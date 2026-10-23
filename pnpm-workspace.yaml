@@ -1,0 +1,9 @@
+---
+# Cross-repo workspace (see MASTER-PLAN.md). Keeps the five repos independent;
+# this file exists so tooling and `npm run test` from the root work uniformly.
+packages:
+  - sc
+  - refuje
+  - sphinc-wallet
+  - autolift
+  - wallitify

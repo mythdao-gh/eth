@@ -1,0 +1,8 @@
+# the five projects are independent git repos — never nest them
+sc/
+refuje/
+sphinc-wallet/
+autolift/
+wallitify/
+# workspace-local artifacts
+node_modules/
