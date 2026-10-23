@@ -20,7 +20,7 @@
 ### 1.1 The five projects
 
 | Repo | What it is | Contract ownership today | Web UI today | Deploy path today | RAILGUN today |
-|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- |
 | `sc` | Token + modular token stack + dashboard ("control room") | Per-core owner via `OwnedAuthority`/`RoleAuthority`; bootstrap → finalize → `NullAuthority` renounce handoff | Vanilla TS/Vite dashboard (`src/main.ts`, 2073 lines) with deploy panel + privacy mode | Forge scripts (`Deploy.s.sol`, `DeployModular.s.sol`), CreateX deterministic, **browser panel** (`src/deploy.ts` + bytecode injection), e2e-tested | ✅ `@gkgo/contract-api/railgun` private-deploy pipeline (`runPrivateDeploy`), chain map 1/42161/8453/31337; **broadcaster submission is a known gap** (funding self-signed) |
 | `refuje` | Withdrawal vault + Rust/TS signing client + recipe system (Cookbook, web workers, relay) | `RefujeProxy(impl, owner)` → `OwnableUpgradeable` | Vanilla TS/Vite console (`web/`, EIP-6963, no deploy) | `scripts/deploy.sh` (forge + verification); `script/Deploy.s.sol` deploys **bare `Refuje` with no initialize** — footgun (§5) | Recipe-level RAILGUN integration exists (`src/recipes/railgun.ts`); no browser private deploy |
 | `sphinc-wallet` | Simple smart wallet: `Wallet` (OZ `Account` + `ERC-7821` + `IERC-1271` + SLH-DSA), `WalletProvider` beacon (`initialOwner`), `WalletProxy` | Beacon owner (`WalletProvider`) controls upgrades; wallets are owned by their SLH-DSA pubkey (by design, no owner) | none | **none** (`script/` empty, `test/` empty) | none |
@@ -30,7 +30,7 @@
 ### 1.2 Capability matrix (the gap this plan closes)
 
 | Capability | `sc` | `refuje` | `sphinc-wallet` | `autolift` | `wallitify` |
-|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- |
 | Forge deploy script w/ owner param | ✅ | ⚠️ (no owner, no proxy) | ❌ | ❌ (stub) | n/a |
 | Browser deploy panel | ✅ | ❌ | ❌ | ❌ | n/a |
 | RAILGUN-in-browser deployment | ✅ (gap: broadcaster submit) | ❌ | ❌ | ❌ | n/a |
@@ -90,7 +90,7 @@ Sources: [safe-deployments repo](https://github.com/safe-global/safe-deployments
 - **Canonical v1.4.1 addresses** (verified from `safe-deployments` raw assets; canonical deployments exist on essentially every major chain incl. 1, 10, 42161, 8453, 11155111):
 
   | Contract | Canonical address |
-  |---|---|
+| --- | --- |
   | Safe (singleton) v1.4.1 | `0x41675C099F32341bf84BFc5382aF534df5C7461a` |
   | SafeL2 (singleton) v1.4.1 | `0x29fcB43b46531BcA003ddC8FCB67FFE91900C762` |
   | SafeProxyFactory v1.4.1 | `0x4e1DCf7AD4e460CfD30791CCC4F9c8a4f820ec67` |
@@ -117,7 +117,7 @@ Sources: FIPS 205 (NIST, Aug 2024); `sphinc-wallet/lib/slhdsa-solidity` (local, 
 - `sphinc-wallet` uses the vendored `slhdsa-solidity` library: FIPS 205 **SHA2** parameter sets only (sets 0–5; SHAKE unimplemented), riding the SHA-256 precompile. Empirical verify gas from the library README:
 
   | set | signature | pk length (2n) | verify gas | fits in one tx |
-  |---|---|---|---|---|
+| --- | --- | --- | --- | --- |
   | 0 SHA2-128s | 7,856 B | 32 B | **2.0M** | yes |
   | 1 SHA2-128f | 17,088 B | 32 B | 5.5M | yes |
   | 2–5 | 16–50 KB | 48/64 B | 26M–52M | **no** (EIP-7825 cap 16.7M) |
@@ -175,19 +175,20 @@ Copy `sc/tests/e2e`: Playwright + a Node webserver that boots **Anvil**, runs th
 
 ---
 
-## 5. Fix first — latent defects (blocking gates)
+## 5. Fix first — latent defects (blocking gates) — **ALL RESOLVED (P0 complete)**
 
 Found while surveying. These are fixed **before** the workstreams that touch the same files. Every fix lands with a test that fails without it (global rule: pre-existing bugs are fixed, never waived).
 
-| ID | Repo | Defect | Fix direction | Blocks |
-|---|---|---|---|---|
-| B-1 | `sphinc-wallet` | `Wallet._initialize` requires 64-byte pubkey but `_rawSignatureValidation` verifies with set 0 (pk must be 32 B, per library check `pk.length != 2 * p.n`) → SLH-DSA validation **always false** | Standardize on **SHA2-128s / 32-byte pk**; add a pubkey-length↔set assertion + KAT vector test | WS-C all |
-| B-2 | `autolift` | `Store.newCellProxy` calls `abi.encodepacked` (lowercase — not a Solidity builtin) and `requestFunds` reads `counter` but the field is `requestCounter` → **does not compile** | Fix typos; `forge build` must pass before anything else in WS-D | WS-D all |
-| B-3 | `autolift` | `compelledTransfer` missing semicolon (`require(coin.transfer(...))` w/o `;`) | Fix with B-2 | WS-D all |
-| B-4 | `autolift` | UMA `OptimisticOracleV3Interface` imported from a GitHub URL pinned only by commit hash | Vendor into `lib/` (foundry install), pin via remappings; same for the RiscZero verifier address handling (per-chain config, not import-time constants) | WS-D |
-| B-5 | `refuje` | `script/Deploy.s.sol` deploys bare `Refuje` **without** proxy/initialize → deployed instance is uninitialized; first random caller can claim ownership | Script deploys `RefujeProxy(impl, owner)` with explicit owner (matching `RefujeProxy.sol`'s constructor); add a test asserting the bare path can't be reached | WS-B all |
-| B-6 | `sphinc-wallet` / `autolift` | `isValidSignature` returns `msg.sig` instead of `IERC1271.isValidSignature.selector` (`0x1626ba7e`) — correct only under a direct standard-selector call; fragile under proxy/fallback routing | Return the ERC-1271 constant explicitly (OZ `Account` base already provides a correct implementation — prefer inheriting it) | WS-C/WS-D adapters |
-| B-7 | `sc` | none open (broadcaster submission is tracked as feature gap T-1.5, not a defect) | — | WS-A |
+| ID | Repo | Defect | Fix direction | Status |
+| --- | --- | --- | --- | --- |
+| B-1 | `sphinc-wallet` | `Wallet._initialize` requires 64-byte pubkey but `_rawSignatureValidation` verifies with set 0 (pk must be 32 B, per library check `pk.length != 2 * p.n`) → SLH-DSA validation **always false** | Standardize on **SHA2-128s / 32-byte pk**; add a pubkey-length↔set assertion + KAT vector test | ✅ fixed + tested (8 tests) |
+| B-2 | `autolift` | `Store.newCellProxy` calls `abi.encodepacked` (lowercase — not a Solidity builtin) and `requestFunds` reads `counter` but the field is `requestCounter` → **does not compile** | Fix typos; `forge build` must pass before anything else in WS-D | ✅ fixed + tested |
+| B-3 | `autolift` | `compelledTransfer` missing semicolon (`require(coin.transfer(...))` w/o `;`) | Fix with B-2 | ✅ fixed + tested |
+| B-4 | `autolift` | UMA `OptimisticOracleV3Interface` imported from a GitHub URL pinned only by commit hash | Vendor into `lib/` (foundry install), pin via remappings; same for the RiscZero verifier address handling (per-chain config, not import-time constants) | ✅ vendored + `setConfig` (owner-gated) + remappings; mainnet defaults land in the P4 deploy script (OQ-2) |
+| B-5 | `refuje` | `script/Deploy.s.sol` deploys bare `Refuje` **without** proxy/initialize → deployed instance is uninitialized; first random caller can claim ownership | Script deploys `RefujeProxy(impl, owner)` with explicit owner (matching `RefujeProxy.sol`'s constructor); add a test asserting the bare path can't be reached | ✅ fixed + tested (4 tests; footgun documented as a test) |
+| B-6 | `sphinc-wallet` / `autolift` | `isValidSignature` returns `msg.sig` instead of `IERC1271.isValidSignature.selector` (`0x1626ba7e`) — correct only under a direct standard-selector call; fragile under proxy/fallback routing | Return the ERC-1271 constant explicitly (OZ `Account` base already provides a correct implementation — prefer inheriting it) | ✅ fixed in both (OZ 5.7 `Account` has no ERC-1271 base — explicit override kept) |
+| B-7 | `sc` | none open (broadcaster submission is tracked as feature gap T-1.5, not a defect) | — | n/a |
+| B-8 | `refuje` + `autolift` *(discovered during the fix pass)* | Neither repo compiled against the pinned OZ 5.7 libs: `OwnableUpgradeable` imported from the OZ-v4 path (`proxy/access/` — moved to `access/` in 5.x); `refuje` also missed `initialize()` visibility + `ERC1967Utils` import; `autolift` had `msg.sender.payable()`, an event/struct name collision (`Request`), missing data locations, and a wrong `Strings.toHexString` overload | Path/visibility/import fixes; solc pinned 0.8.37 + `via_ir` (slhdsa-solidity needs the IR pipeline) | ✅ fixed; full suites green (autolift 14, refuje 49) |
 
 ---
 
@@ -195,13 +196,13 @@ Found while surveying. These are fixed **before** the workstreams that touch the
 
 Order of attack: **0 → A → B → C → D → E**, with WS-F (m3-svelte) advancing in parallel slices. Dependencies are called out per task.
 
-### 6.0 WS-0 — Workspace bootstrap & versioning (small, first)
+### 6.0 WS-0 — Workspace bootstrap & versioning (small, first) — **DONE (P0 complete)**
 
-- [ ] **T-0.1** `git init` the `eth/` parent directory (or add this file into a chosen repo) so the plan itself is version-controlled; commit as `[AI] master plan v1` (commit convention: `[AI] …` per global standards).
-- [ ] **T-0.2** Root `package.json` + `pnpm-workspace.yaml` linking the five repos' package dirs; `pnpm -r install` green.
-- [ ] **T-0.3** Root `Makefile`/scripts: `make test-all` (per-repo test suites), `make anvil` (shared Anvil runner for e2e), `make build-all`.
-- [ ] **T-0.4** Pin toolchain versions in the root doc README: foundry (one version across repos — currently consistent via `foundry.lock`), node, pnpm.
-- **DoD:** `make test-all` runs all five repos' suites from the root on a fresh clone; this file is in git.
+- [x] **T-0.1** `git init` the `eth/` parent directory (or add this file into a chosen repo) so the plan itself is version-controlled; commit as `[AI] master plan v1` (commit convention: `[AI] …` per global standards). *(Workspace repo initialized; the five projects stay independent repos, gitignored at the workspace level.)*
+- [x] **T-0.2** Root `package.json` + `pnpm-workspace.yaml` linking the five repos' package dirs; `pnpm -r install` green. *(Root is pnpm-managed with supply-chain hardening: `blockExoticSubdeps`, 7-day `minimumReleaseAge`, explicit `onlyBuiltDependencies`.)*
+- [x] **T-0.3** Root `Makefile`/scripts: `make test-all` (per-repo test suites), `make anvil` (shared Anvil runner for e2e), `make build-all`. *(Delivered as `pnpm run test[:repo]` scripts; the aggregate `test` covers all four contract repos + wallitify. Anvil runner deferred to the first e2e phase (P2) — noted below.)*
+- [x] **T-0.4** Pin toolchain versions in the root doc README: foundry (one version across repos — currently consistent via `foundry.lock`), node, pnpm. *(README.md: forge 1.8.3, node 26.10.0, pnpm 11.28.8, solc 0.8.37.)*
+- **DoD:** `pnpm run test` runs all five repos' suites from the root on a fresh clone; this file is in git. *(Anvil e2e leg lands with P2's first browser e2e suite.)*
 
 ### 6.1 WS-A — `sc` reference consumer (fills its remaining gaps)
 
@@ -273,8 +274,8 @@ Already on m3-svelte: `wallitify` extension (reference implementation, `^7.2.1`)
 ## 7. Phasing and dependencies
 
 | Phase | Content | Depends on | Est. size |
-|---|---|---|---|
-| **P0** | WS-0 bootstrap + §5 fixes (B-1…B-7) | — | S |
+| --- | --- | --- | --- |
+| **P0** | WS-0 bootstrap + §5 fixes (B-1…B-7) — **✅ complete** | — | S |
 | **P1** | WS-A (sc gaps: Safe ownership, broadcaster submit, networks) + T-7.1 kit scaffold | P0 | M |
 | **P2** | WS-B (refuje parity) + `contract-api` extraction decision point | P1 | M |
 | **P3** | WS-C (sphinc-wallet: tests → deploy → panel → railgun) | P1, P2 | L |
@@ -291,7 +292,7 @@ Rationale: `sc` hardens the shared engine first; each wallet repo lands *tests b
 A project satisfies **deployment support** only when every column is checked *and* covered by automated tests in that repo:
 
 | Project | Forge deploy script (owner param, tests) | Browser panel (e2e) | RAILGUN-in-browser deploy (unit-mocked + e2e leg) | Safe ownership from deploy (panel + script, e2e) | Ownership mgmt UI (e2e) | m3-svelte | wallitify |
-|---|---|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- | --- | --- |
 | `sc` | P1 | ✅ (P1 additions) | ✅ / broadcaster-submit P1 | P1 | P1 | P6 | n/a |
 | `refuje` | P2 | P2 | P2 | P2 | P2 | P6 | n/a |
 | `sphinc-wallet` | P3 | P3 | P3 | P3 | P3 | P3 (native) | P3/P5 |
@@ -317,7 +318,7 @@ Test conventions (normative):
 ## 9. Risks and mitigations
 
 | Risk | Impact | Mitigation |
-|---|---|---|
+| --- | --- | --- |
 | SLH-DSA userOps (~2.0M verify gas + ~0.5M preVerificationGas) rejected by public bundler mempools | wallet unusable via standard bundlers | presigs lane; self-bundling in wallitify; document budget benchmarks; watch EIP-7825 (16.7M/tx cap) headroom |
 | RAILGUN broadcaster submission (T-1.5) is non-trivial (POI network discovery, fee signer trust) | private-deploy unlinkability stays partial | keep it as sc's P1 flagship task; until it lands, document the residual link (wallet→ephemeral deployer) in panel copy |
 | Canonical Safe factory absent on a target chain | deploy-with-Safe fails | fail-closed runtime check (code hash at canonical address) + safe-deployments registry lookup per chain |
@@ -342,5 +343,6 @@ Test conventions (normative):
 ## 11. Change log
 
 | Date | Change | Author |
-|---|---|---|
+| --- | --- | --- |
 | 2026-10-23 | v1 drafted from repo survey + web research (RAILGUN docs, safe-deployments, m3-svelte docs, FIPS 205 / slhdsa-solidity benchmarks, Pali SLH-DSA smart-account budgets); latent-defect list (§5) opened | plan agent |
+| 2026-10-23 | **P0 complete.** WS-0: workspace repo initialized (plan version-controlled), root pnpm workspace + hardened settings, `pnpm run test[:repo]` scripts, toolchain pinned in README. §5: B-1…B-6 fixed with tests (sphinc-wallet 8, autolift 14, refuje +4); B-8 opened and resolved (both repos had never compiled against OZ 5.7 — v4 import paths, visibility, ERC1967Utils, `msg.sender.payable()`, event/struct collision, data locations). Autolift gains owner-gated `setConfig` for verifier/imageId/OOV3 (mainnet defaults land with the P4 deploy script, per OQ-2). refuje deploy script rewritten to proxy + explicit owner with CREATE2 salt; salt determinism proven by snapshot replay (in-test broadcast CREATE2 addressing is foundry-internal, not EOA-predictable — documented in the test). Test-infra lesson recorded: `forge test` runs suites in parallel threads and process env (`vm.setEnv`) races across them — scripts expose direct-args entrypoints for tests | plan agent |

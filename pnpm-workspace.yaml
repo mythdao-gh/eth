@@ -7,3 +7,12 @@ packages:
   - sphinc-wallet
   - autolift
   - wallitify
+
+# Supply-chain hardening (pnpm >= 10.16): no git/tarball subdependencies, fresh
+# releases age-gated for a week, and only the known build-script packages run
+# postinstall. Extend the allowlist deliberately, never reflexively.
+blockExoticSubdeps: true
+minimumReleaseAge: 10080
+onlyBuiltDependencies:
+  - esbuild
+  - playwright
