@@ -276,12 +276,16 @@ Already on m3-svelte: `wallitify` extension (reference implementation, `^7.2.1`)
 | Phase | Content | Depends on | Est. size |
 | --- | --- | --- | --- |
 | **P0** | WS-0 bootstrap + §5 fixes (B-1…B-7) — **✅ complete** | — | S |
-| **P1** | WS-A (sc gaps: Safe ownership, broadcaster submit, networks) + T-7.1 kit scaffold | P0 | M |
-| **P2** | WS-B (refuje parity) + `contract-api` extraction decision point | P1 | M |
-| **P3** | WS-C (sphinc-wallet: tests → deploy → panel → railgun) | P1, P2 | L |
-| **P4** | WS-D (autolift: same ramp) | P3 (kit + adapters patterns proven) | L |
-| **P5** | WS-E (wallitify adapters e2e matrix complete) | P3, P4 | M |
-| **P6** | WS-F slices (T-7.2, T-7.3) run P1→P5 in parallel; finish with T-7.5 | kit (T-7.1) | M, spread |
+| **P1** | WS-A (sc gaps: Safe ownership, broadcaster submit, networks) + kit scaffold — **✅ complete** | P0 | M |
+| **P2** | WS-B (refuje parity) — **✅ script/panel/Safe/ownership done; T-2.4 RAILGUN deploy remaining** + extraction decision point | P1 | M |
+| **P3** | WS-C (sphinc-wallet: tests → deploy → panel → railgun) — **✅ tests/deploy/panel done; T-3.4 RAILGUN + adapter wiring in panel remaining** | P1, P2 | L |
+| **P4** | WS-D (autolift: same ramp) — **✅ compile/tests/deploy/config/panel done; RAILGUN + adapter wiring remaining** | P3 (kit + adapters patterns proven) | L |
+| **P5** | WS-E (wallitify adapters) — **✅ adapters landed (T-6.1/2/3/5); T-6.4 extension-harness e2e remaining** | P3, P4 | M |
+| **P6** | WS-F (m3-svelte migration of sc + refuje dashboards; T-7.5 visual pass) — **❌ not started** (deploy-kit logic + new panels are Svelte/m3-svelte per T-7.1/T-7.4; the two legacy dashboards still need the slice-wise rewrite behind their e2e gates) | kit (T-7.1) | M, spread |
+
+---
+
+**Implementation snapshot (2026-10-24):** P0–P1 complete; P2–P5 complete except the items noted above (T-2.4, T-3.4, T-6.4, plus the P6 migration). Every completed task has code + tests per the DoD; per-repo commits use `[AI] …`. Next session should pick up T-2.4 (refuje RAILGUN via a viem bridge over contract-api's FundingSource), then P6 slices, then the T-6.4 harness e2e.
 
 Rationale: `sc` hardens the shared engine first; each wallet repo lands *tests before deploy code* (the user's "(tests + code)" requirement — test-first at repo level); wallitify adapters come after both account contracts are stable; the UI track never blocks contract work.
 
