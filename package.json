@@ -11,12 +11,5 @@
     "test:wallitify": "cd wallitify && pnpm -r test && pnpm -r typecheck",
     "test:forge": "npm run test:sc --silent || true && npm run test:refuje && npm run test:sphinc-wallet && npm run test:autolift",
     "test": "npm run test:forge && npm run test:wallitify"
-  },
-  "devEngines": {
-    "packageManager": {
-      "name": "pnpm",
-      "version": "^11.8.0",
-      "onFail": "download"
-    }
   }
 }
