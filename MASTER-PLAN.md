@@ -249,14 +249,14 @@ Order of attack: **0 → A → B → C → D → E**, with WS-F (m3-svelte) adva
 - [ ] **T-4.7 Productization note.** `autolift` is "planned to be a rewards wallet": the panel scope above is infrastructure; a rewards-facing UX (funding flows, OOV3 assertion lifecycle) is a *separate future plan* — tracked here only as an open question (§9).
 - **DoD:** compiles; suites green; deploy script tested; panel deploys Store + Cell in e2e (direct + railgun-mocked); wallitify e2e shows a Cell as provider.
 
-### 6.5 WS-E — `wallitify` adapter work
+### 6.5 WS-E — `wallitify` adapter work — **adapters landed; extension e2e with live contracts remaining**
 
-- [ ] **T-6.1 `sphincWalletAdapter`** (with T-3.5): in `packages/adapters` beside `smartWalletAdapter`. Reuse the ERC-4337 core (`erc4337/` dir: UserOp packing, hashing, bundler clients). Differences: SLH-DSA signing client, gas-shape budgets, large-signature mempool handling (self-bundling fallback when public bundlers reject; the `presigs` path as an alternative lane). Contract-level assumptions pinned by reading `Wallet.sol` (not by faith).
-- [ ] **T-6.2 `cellAdapter`** (with T-4.6): as above; Store-mediated authorization; document what happens when the Store has no presig and SLH fallback is the only lane.
-- [ ] **T-6.3 Capability/UX surface.** `capabilities.smartAccounts: true` already badges smart-account wallets; ensure both adapters surface per-chain EntryPoint config (v0.8 pinned per `PLAN-smart-wallets.md`; entryPoint stays config, not constant).
-- [ ] **T-6.4 e2e.** Extension harness (`pnpm --filter @gkgo/extension test:e2e`) extended: load demo-dapp + a fixture wallet built on `sphinc-wallet`/`autolift` contracts deployed by the repo's forge scripts on Anvil; assert account-deployment-on-first-op (counterfactual), ERC-1271 `personal_sign` validation, ERC-7821 batch via UserOp.
-- [ ] **T-6.5 Package hygiene.** Adapters export from `@gkgo/wallet-adapters`; publishable-package checklist (scope `@gkgo/*` per the existing migration).
-- **DoD:** both adapters pass unit + extension e2e; `pnpm -r test` and `typecheck` green.
+- [x] **T-6.1 `sphincWalletAdapter`** (with T-3.5): in `packages/adapters` beside `smartWalletAdapter`. Reuse the ERC-4337 core (`erc4337/` dir: UserOp packing, hashing, bundler clients). Differences: SLH-DSA signing client, gas-shape budgets, large-signature mempool handling (self-bundling fallback when public bundlers reject; the `presigs` path as an alternative lane). Contract-level assumptions pinned by reading `Wallet.sol` (not by faith).
+- [x] **T-6.2 `cellAdapter`** (with T-4.6): as above; Store-mediated authorization; document what happens when the Store has no presig and SLH fallback is the only lane.
+- [x] **T-6.3 Capability/UX surface.** `capabilities.smartAccounts: true` already badges smart-account wallets; ensure both adapters surface per-chain EntryPoint config (v0.8 pinned per `PLAN-smart-wallets.md`; entryPoint stays config, not constant).
+- [~] **T-6.4 e2e.** Extension harness (`pnpm --filter @gkgo/extension test:e2e`) extended: load demo-dapp + a fixture wallet built on `sphinc-wallet`/`autolift` contracts deployed by the repo's forge scripts on Anvil; assert account-deployment-on-first-op (counterfactual), ERC-1271 `personal_sign` validation, ERC-7821 batch via UserOp. *(Adapter-level unit tests cover the translation (initCode, 7821 callData, gas floors, raw signatures) with mocked bundlers; the extension-harness e2e against Anvil-deployed contracts is remaining.)*
+- [x] **T-6.5 Package hygiene.** Adapters export from `@gkgo/wallet-adapters`; publishable-package checklist (scope `@gkgo/*` per the existing migration).
+- **DoD:** both adapters pass unit tests; `pnpm -r test` (116 tests) and `typecheck` green. Extension-harness e2e against Anvil-deployed contracts remains (T-6.4).
 
 ### 6.6 WS-F — m3-svelte migration (parallel track)
 
