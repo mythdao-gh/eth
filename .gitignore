@@ -6,3 +6,5 @@ autolift/
 wallitify/
 # workspace-local artifacts
 node_modules/
+node_modules/
+pnpm-lock.yaml
