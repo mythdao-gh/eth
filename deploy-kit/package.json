@@ -1,0 +1,15 @@
+{
+  "name": "@gkgo/deploy-kit",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Shared deployment-panel logic + Svelte components for the firestorm/eth panels (master plan §4.3).",
+  "exports": {
+    "./src/*": "./src/*"
+  },
+  "peerDependencies": {
+    "ethers": "^6.17.0",
+    "svelte": "^5.57.2",
+    "@safe-global/safe-deployments": "^1.37.65"
+  }
+}
