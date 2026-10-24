@@ -277,7 +277,7 @@ Already on m3-svelte: `wallitify` extension (reference implementation, `^7.2.1`)
 | --- | --- | --- | --- |
 | **P0** | WS-0 bootstrap + §5 fixes (B-1…B-7) — **✅ complete** | — | S |
 | **P1** | WS-A (sc gaps: Safe ownership, broadcaster submit, networks) + kit scaffold — **✅ complete** | P0 | M |
-| **P2** | WS-B (refuje parity) — **✅ script/panel/Safe/ownership done; T-2.4 RAILGUN deploy remaining** + extraction decision point | P1 | M |
+| **P2** | WS-B (refuje parity) — **✅ complete** (script/panel/Safe/ownership/RAILGUN private deploy) + extraction decision point | P1 | M |
 | **P3** | WS-C (sphinc-wallet: tests → deploy → panel → railgun) — **✅ tests/deploy/panel done; T-3.4 RAILGUN + adapter wiring in panel remaining** | P1, P2 | L |
 | **P4** | WS-D (autolift: same ramp) — **✅ compile/tests/deploy/config/panel done; RAILGUN + adapter wiring remaining** | P3 (kit + adapters patterns proven) | L |
 | **P5** | WS-E (wallitify adapters) — **✅ adapters landed (T-6.1/2/3/5); T-6.4 extension-harness e2e remaining** | P3, P4 | M |
