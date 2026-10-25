@@ -245,7 +245,13 @@ export const TEMPLATE_LITECOIN_BLOCK_HASH = 0;
 export const TEMPLATE_BITCOIN_BLOCK_HASH = 1;
 
 export function renderStatementTemplate(templateId: number, blockHash: Hex): string {
-  const hex = blockHash.slice(2).toLowerCase().padStart(64, "0");
+  // OZ Strings.toHexString(uint256) semantics: minimal-length (leading zero BYTES
+  // dropped, first nonzero byte keeps both nibbles; all-zero renders "00"). Byte
+  // identity with proposeExterns' on-chain rendering is load-bearing — a leading-zero
+  // block hash must land on the same statement string.
+  const full = blockHash.slice(2).toLowerCase().padStart(64, "0");
+  let hex = full.replace(/^(00)+/, "");
+  if (hex === "") hex = "00";
   if (templateId === TEMPLATE_LITECOIN_BLOCK_HASH)
     return `The following is a valid Litecoin block hash:0x${hex}`;
   if (templateId === TEMPLATE_BITCOIN_BLOCK_HASH)
