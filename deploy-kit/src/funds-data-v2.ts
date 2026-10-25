@@ -88,7 +88,9 @@ class Reader {
     return out;
   }
   u8(): number {
-    return this.take(1)[0];
+    const b = this.take(1)[0];
+    if (b === undefined) throw new Error("fundsData v2: truncated");
+    return b;
   }
   u16(): number {
     return Number(BigInt(bytesToHex(this.take(2))));
