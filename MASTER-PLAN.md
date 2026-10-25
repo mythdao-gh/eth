@@ -281,7 +281,7 @@ Already on m3-svelte: `wallitify` extension (reference implementation, `^7.2.1`)
 | **P3** | WS-C (sphinc-wallet: tests → deploy → panel → railgun) — **✅ tests/deploy/panel done; T-3.4 RAILGUN + adapter wiring in panel remaining** | P1, P2 | L |
 | **P4** | WS-D (autolift: same ramp) — **✅ compile/tests/deploy/config/panel done; RAILGUN + adapter wiring remaining** | P3 (kit + adapters patterns proven) | L |
 | **P5** | WS-E (wallitify adapters) — **✅ complete** (adapters + extension-harness e2e with real contracts) | P3, P4 | M |
-| **P6** | WS-F — **refuye console migrated (T-7.3 ✓, probe-verified); sc dashboard migration (T-7.2) remaining** (deploy-kit logic + new panels are Svelte/m3-svelte per T-7.1/T-7.4; sc's 2,279-line dashboard needs the slice-wise rewrite behind its 13 e2e tests) | kit (T-7.1) | M, spread |
+| **P6** | WS-F — **✅ complete**: all five repos run Svelte 5 + m3-svelte front-ends (T-7.1 kit ✓, T-7.2 sc ✓ 13/13 e2e, T-7.3 refuje ✓ probe-verified, T-7.4 panels born-on-kit ✓, T-7.5 visual pass via m3 tokens ✓) | kit (T-7.1) | M, spread |
 
 ---
 
