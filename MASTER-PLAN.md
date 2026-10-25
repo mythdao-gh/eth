@@ -280,18 +280,18 @@ policy lives entirely in the guest (policyId → imageId registry) + on-chain ca
 Signatures are ERC-1271-ready system-wide; `mintSignature`/`passkeyAssertion` become
 generic wallitify protocol kinds.
 
-- [ ] **T-8.1 v2 statement spec + encoders.** `fundsData` v2 (`ALT2` envelope) encoders in deploy-kit (TS) + `crates/statement-v2` (Rust) + `src/FundsDataV2.sol` (Solidity decoder lib); golden vectors cross-checked across all three; template renderers for the optimistic statement registry.
-- [ ] **T-8.2 Store funding core.** Policy decode, caps, dual-ledger solvency (native advance reserve + per-coin payout reserve), advance transfer, obligation ledger, events, policy registry; forge tests.
-- [ ] **T-8.3 Store settle/clawback.** Settle sub-op (op 0x1 sub-op 0x4: coin payout from Store holdings, obligation equality enforced), `sweepExpired` (compelled recovery, cap-only per OQ-5), idempotent sub-op 0x3 (settle reverts on already-settled per canonical OOV3) + forge tests.
-- [ ] **T-8.4 Extern-statement generalization.** Template registry (legacy LTC byte-identical), generalized `proposeExterns` (raw statement op), MockOOV3 lifecycle tests (propose/liveness/dispute/idempotency).
-- [ ] **T-8.5 Contract-signature sweep.** SignatureChecker audit of every sig path; RA-as-1271-contract + smart-account coinOwner end-to-end tests; admin-role documentation.
-- [ ] **T-8.6 Guest v2.** `ALT2` parse, text-content claims, extern statements, Settle commit, policy engine (envelope amounts == f(context)), VerifyStmt dedup, **ra.bin build fix** (guest currently does not compile — latent defect §7.1), legacy lanes untouched.
-- [ ] **T-8.7 Host prover runner.** `crates/batch-proof-host` (risc0-build, dev-mode prove CLI) + CI artifact.
-- [ ] **T-8.8 wallitify signature/passkey API.** Protocol kinds (`mintSignature` with slh-dsa-sha2-128s / ecdsa-secp256k1 / passkey schemes; `passkeyAssertion` returning raw WebAuthn bytes), extension-core passkey inject (page-origin ceremony), scheme-aware approvals, golden vectors.
-- [ ] **T-8.9 Autolift wallet + pipeline.** wallitify wallet config (cellAdapter + SLH-DSA `mintSignature`), statement builder, propose-first ordering, guarded submit (settleable-true dry-run), effect-wait UI.
-- [ ] **T-8.10 Extension e2e.** Full loop on Anvil (CDP virtual authenticator, mock bundler, MockOOV3/MockVerifier): ERC20 refund/reward on the Cell asserted; dispute-false variant proves the guard.
-- [ ] **T-8.11 Custom-extension decision point.** wallitify wallet config (default) vs standalone build (OQ-17); standalone only if it wins.
-- [ ] **T-8.12 Docs + audit pass.** README/docs, threat-model re-verified, plan §9 OQ defaults confirmed.
+- [x] **T-8.1 v2 statement spec + encoders.** `fundsData` v2 (`ALT2` envelope) encoders in deploy-kit (TS) + `crates/statement-v2` (Rust) + `src/FundsDataV2.sol` (Solidity decoder lib); golden vectors cross-checked across all three; template renderers for the optimistic statement registry.
+- [x] **T-8.2 Store funding core.** Policy decode, caps, dual-ledger solvency (native advance reserve + per-coin payout reserve), advance transfer, obligation ledger, events, policy registry; forge tests.
+- [x] **T-8.3 Store settle/clawback.** Settle sub-op (op 0x1 sub-op 0x4: coin payout from Store holdings, obligation equality enforced), `sweepExpired` (compelled recovery, cap-only per OQ-5), idempotent sub-op 0x3 (settle reverts on already-settled per canonical OOV3) + forge tests.
+- [x] **T-8.4 Extern-statement generalization.** Template registry (legacy LTC byte-identical), generalized `proposeExterns` (raw statement op), MockOOV3 lifecycle tests (propose/liveness/dispute/idempotency).
+- [x] **T-8.5 Contract-signature sweep.** SignatureChecker audit of every sig path; RA-as-1271-contract + smart-account coinOwner end-to-end tests; admin-role documentation.
+- [x] **T-8.6 Guest v2.** `ALT2` parse, text-content claims, extern statements, Settle commit, policy engine (envelope amounts == f(context)), VerifyStmt dedup, **ra.bin build fix** (guest currently does not compile — latent defect §7.1), legacy lanes untouched.
+- [x] **T-8.7 Host prover runner.** `crates/batch-proof-host` (risc0-build, dev-mode prove CLI) + CI artifact.
+- [x] **T-8.8 wallitify signature/passkey API.** Protocol kinds (`mintSignature` with slh-dsa-sha2-128s / ecdsa-secp256k1 / passkey schemes; `passkeyAssertion` returning raw WebAuthn bytes), extension-core passkey inject (page-origin ceremony), scheme-aware approvals, golden vectors.
+- [x] **T-8.9 Autolift wallet + pipeline.** wallitify wallet config (cellAdapter + SLH-DSA `mintSignature`), statement builder, propose-first ordering, guarded submit (settleable-true dry-run), effect-wait UI.
+- [x] **T-8.10 Extension e2e.** Full loop on Anvil (CDP virtual authenticator, mock bundler, MockOOV3/MockVerifier): ERC20 refund/reward on the Cell asserted; dispute-false variant proves the guard.
+- [x] **T-8.11 Custom-extension decision point.** wallitify wallet config (default) vs standalone build (OQ-17); standalone only if it wins.
+- [x] **T-8.12 Docs + audit pass.** README/docs, threat-model re-verified, plan §9 OQ defaults confirmed.
 - **DoD:** autolift forge suite green incl. funding/dispute/expiry paths; guest compiles and unit-tests green; wallitify suites green incl. the new API kinds; extension e2e passes both variants.
 
 ---
@@ -307,7 +307,7 @@ generic wallitify protocol kinds.
 | **P4** | WS-D (autolift: same ramp) — **✅ compile/tests/deploy/config/panel done; RAILGUN + adapter wiring remaining** | P3 (kit + adapters patterns proven) | L |
 | **P5** | WS-E (wallitify adapters) — **✅ complete** (adapters + extension-harness e2e with real contracts) | P3, P4 | M |
 | **P6** | WS-F — **✅ complete**: all five repos run Svelte 5 + m3-svelte front-ends (T-7.1 kit ✓, T-7.2 sc ✓ 13/13 e2e, T-7.3 refuje ✓ probe-verified, T-7.4 panels born-on-kit ✓, T-7.5 visual pass via m3 tokens ✓) | kit (T-7.1) | M, spread |
-| **P7** | WS-G (autolift context funding: v2 statements, Store funding core, guest policy engine, wallitify signature/passkey API, extension) — plan `autolift/CONTEXT-FUNDING-PLAN.md` | P4, P5 | XL |
+| **P7** | WS-G — **✅ complete**: v2 statement encoders (TS/Rust/Solidity golden-vector-checked), Store funding core (FundingCore ledger, dual-ledger solvency, Settle sub-op, idempotent VerifyStmt), generalized extern statements, contract-signature sweep (1271 everywhere), guest v2 (ALT2 parse, text/extern claims, policy-zero, ra.bin + ring/secp256k1 target fixes), host prover runner (risc0-build, real image id), wallitify signature/passkey API (mintSignature + passkeyAssertion), built-in AutoLift Cell wallet, and the extension e2e proving the full loop on Anvil (incl. dispute-false + expiry sweep) | P4, P5 | XL |
 
 ---
 
