@@ -6,7 +6,12 @@ packages:
   - refuje
   - sphinc-wallet
   - autolift
+  - autolift/extension
+  - autolift/site
   - wallitify
+
+allowBuilds:
+  esbuild: set this to true or false
 
 # Supply-chain hardening (pnpm >= 10.16): no git/tarball subdependencies, fresh
 # releases age-gated for a week, and only the known build-script packages run
@@ -16,3 +21,8 @@ minimumReleaseAge: 10080
 onlyBuiltDependencies:
   - esbuild
   - playwright
+
+# New versions must age a week; these pins keep the graph on mature releases.
+overrides:
+  vite: 8.3.4
+  "@safe-global/safe-deployments": 1.37.64
