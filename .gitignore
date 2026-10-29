@@ -5,6 +5,7 @@ sphinc-wallet/
 autolift/
 wallitify/
 fakeable/
+markets/
 # workspace-local artifacts
 node_modules/
 node_modules/
