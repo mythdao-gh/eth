@@ -6,6 +6,7 @@ autolift/
 wallitify/
 fakeable/
 markets/
+contract-api/
 # workspace-local artifacts
 node_modules/
 node_modules/
