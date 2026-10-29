@@ -30,6 +30,7 @@ import {
   type BroadcasterSelection,
   type FundingSource,
 } from "@gkgo/contract-api/railgun";
+import type { ContractCall, ExecutionEvent, ExecutionQuote, ExecutionResult } from "@gkgo/contract-api";
 
 /** Chains where private (RAILGUN) execution is offered (re-exported for UI gating). */
 export { RAILGUN_CHAIN_IDS } from "@gkgo/contract-api/railgun";
@@ -93,6 +94,9 @@ export interface RailgunHost {
 export interface RailgunSession {
   sdk: ReturnType<typeof createRailgunSdk>;
   railgunAddress: string;
+  /** Derived shield key (public shield transactions are signed by this key's
+   *  owner — the host wallet). Needed for the ERC-20 shield on-ramp. */
+  shieldPrivateKey: string;
   chainId: number;
   unshieldFeeBps: bigint;
   selfSubmit: (tx: { to: Address; data: Hex; value?: bigint }) => Promise<Hex>;
@@ -172,6 +176,12 @@ export async function bootstrapRailgunFunding(host: RailgunHost): Promise<Fundin
     );
     return session.contextWith();
   }
+}
+
+/** Bootstrap the engine + wallet session directly (runtime coin interactions
+ *  that need the 0zk address / shield key, not just a funding context). */
+export async function bootstrapRailgunSession(host: RailgunHost): Promise<RailgunSession> {
+  return bootstrapRailgunSessionInner(host);
 }
 
 async function bootstrapRailgunSessionInner(host: RailgunHost): Promise<RailgunSession> {
@@ -265,6 +275,7 @@ async function bootstrapRailgunSessionInner(host: RailgunHost): Promise<RailgunS
   return {
     sdk,
     railgunAddress: info.railgunAddress,
+    shieldPrivateKey,
     chainId: host.chainId,
     unshieldFeeBps: unshieldFeeBpsForChain(host.chainId),
     selfSubmit,
@@ -359,4 +370,24 @@ export async function resolveRailgunFunding(host: RailgunHost): Promise<FundingS
     return window.__contractApiFunding();
   }
   return bootstrapRailgunFunding(host);
+}
+
+/**
+ * The full runtime context for coin interactions (quote + execute), e2e
+ * hookable the same way. FundingSource is the narrow deploy-time surface; this
+ * is the full one.
+ */
+export type RailgunRuntimeContext = FundingSource & {
+  quote: (calls: ContractCall[]) => Promise<ExecutionQuote>;
+  execute: (
+    calls: ContractCall[],
+    opts?: { onProgress?: (progress: number) => void },
+  ) => AsyncGenerator<ExecutionEvent, ExecutionResult>;
+};
+
+export async function resolveRailgunContext(host: RailgunHost): Promise<RailgunRuntimeContext> {
+  if (typeof window !== "undefined" && window.__contractApiFunding) {
+    return window.__contractApiFunding() as Promise<RailgunRuntimeContext>;
+  }
+  return bootstrapRailgunFunding(host) as Promise<RailgunRuntimeContext>;
 }

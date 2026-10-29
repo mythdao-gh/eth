@@ -11,6 +11,22 @@ create-a-Safe through SafeProxyFactory v1.4.1 canonical addresses) and the
 - `src/OwnerPicker.svelte` — Svelte 5 + m3-svelte owner field with live
   classification and an optional create-Safe flow.
 
+## Runtime coin interactions (RAILGUN)
+
+- `src/private-coin.ts` — the runtime counterpart to private-deploy: any dApp's
+  coin movements (deposits, redeems, wraps, …) route through
+  `runCoinsPrivately(host, calls)`. Each call declares its ERC-20 `spends` and
+  `receives`; the context unshields exactly the spends into Relay Adapt,
+  executes the calls atomically (Relay Adapt is msg.sender), and re-shields
+  every declared output to the user's 0zk balance — undeclared flows are
+  refused as a funds-safety measure. `quoteCoinsPrivately` prices gas +
+  RAILGUN fees up front; `shieldErc20` is the public on-ramp. Broadcasters
+  submit when a fee token is configured (the wallet↔interaction link never
+  appears on-chain), otherwise self-signed fallback. e2e hook:
+  `window.__contractApiFunding`.
+- Consumers: markets/site (private deposit/redeem mode), refuje (deploys),
+  the panels (deploys). Autolift's site moves no user coins at runtime.
+
 ## node_modules provenance
 
 `node_modules/` here (and in the panels' `web/node_modules/`) is **vendored by
