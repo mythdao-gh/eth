@@ -5,10 +5,11 @@ sphinc-wallet/
 autolift/
 wallitify/
 fakeable/
+# legacy local checkouts (moved into utils/):
+contract-api/
 batchcalls/
 utils/
 markets/
-contract-api/
 # workspace-local artifacts
 node_modules/
 node_modules/
