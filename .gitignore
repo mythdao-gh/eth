@@ -6,6 +6,7 @@ autolift/
 wallitify/
 fakeable/
 batchcalls/
+utils/
 markets/
 contract-api/
 # workspace-local artifacts
