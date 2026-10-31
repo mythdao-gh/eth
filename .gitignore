@@ -5,6 +5,7 @@ sphinc-wallet/
 autolift/
 wallitify/
 fakeable/
+batchcalls/
 markets/
 contract-api/
 # workspace-local artifacts
