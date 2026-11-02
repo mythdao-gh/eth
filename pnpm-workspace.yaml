@@ -11,17 +11,17 @@ packages:
   - wallitify
 
 allowBuilds:
-  '@railgun-community/wallet': set this to true or false
-  blake-hash: set this to true or false
-  bufferutil: set this to true or false
-  es5-ext: set this to true or false
-  esbuild: set this to true or false
-  keccak: set this to true or false
-  secp256k1: set this to true or false
-  utf-8-validate: set this to true or false
-  web3: set this to true or false
-  web3-bzz: set this to true or false
-  web3-shh: set this to true or false
+  '@railgun-community/wallet': true
+  blake-hash: true
+  bufferutil: true
+  es5-ext: true
+  esbuild: true
+  keccak: true
+  secp256k1: true
+  utf-8-validate: true
+  web3: true
+  web3-bzz: true
+  web3-shh: true
 
 # Supply-chain hardening (pnpm >= 10.16): no git/tarball subdependencies, fresh
 # releases age-gated for a week, and only the known build-script packages run
