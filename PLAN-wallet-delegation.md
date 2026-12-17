@@ -1,10 +1,12 @@
 # Wallet delegation — ERC-7710 and ERC-7715
 
-Status: Draft v1 for review · 2026-12-17 · plan only
+Status: Local implementation in progress · 2026-12-17 · no production enablement
+
+See the [implementation report](docs/wallet-delegation/IMPLEMENTATION.md) for tested routes, remaining wallet work, and the revocation runbook.
 
 Give a dApp permission once, then let its session account execute bounded actions while the user, browser, and wallet are offline. ERC-7715 handles the grant; ERC-7710 enforces it on-chain. A transaction rewrite can prepare a redemption, but cannot create permission or expand it.
 
-Start with one real grant on Sphinc Wallet. Prove offline execution, a narrower grant, and on-chain revocation before expanding to AutoLift, Safe, and the wallet frontends. The main costs are contract review, account-specific integration, and gas for SLH-DSA verification. Review the proposed permission limits and rollout gates before implementation.
+The native-transfer profile works locally for Sphinc and Safe. Wallet adapters must remain off by default until their deployment, approval, and recovery paths pass review.
 
 ## 1. Requirements
 
@@ -165,3 +167,4 @@ Use the ERC-7710 manager's `redeemDelegations(bytes[],bytes32[],bytes[])` entry 
 ## Changelog
 
 - 2026-12-17 — Draft v1: scope, wallet inventory, proposed limits, and implementation gates.
+- 2026-12-17 — Local native-transfer implementation and tests; tracked remaining wallet and rollout gates.
