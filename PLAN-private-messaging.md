@@ -351,6 +351,16 @@ The shared conformance suite (vectors, not implementation) pins:
   every member through the batch path, advance the epoch, and let a member
   collect the epochs it missed. This is what makes the Ethereum transport usable
   without MLS on the other side.
+  *Done.* `GroupRegistry` stores a group-key commitment per epoch
+  (`groupKeyAtEpoch`, `groupKeyOf`) and never the key. Two enforcement points
+  matter: **a membership change must rotate** (`KeyRequiredOnMembershipChange`),
+  because a removed member still holds the previous key and would otherwise read
+  everything sent after leaving; and `rotateGroupKey` covers rotating without a
+  membership change. The key is derived (`deriveGroupKey`) and distributed
+  through the same batched, per-member sealed path as a message, marked
+  `kind: "group-key"` inside the commitment so `receive` does not surface it as a
+  message. `collectGroupKey` finds the sealed copy and checks it against the
+  chain's commitment — a mismatch means the member missed a rotation.
 - **M-5 — MLS transport.** Adapter over the chosen MLS library behind the same
   interface; the conformance suite runs on both transports.
 - **M-6 — Tooling.** A minimal CLI/UI that lists groups and reads them via
