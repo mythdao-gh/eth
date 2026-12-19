@@ -1,11 +1,17 @@
 # PLAN: batched private messages on Ethereum — a transport that speaks MLS
 
-Status: **DRAFT v3 for review** · 2026-12-19
+Status: **DRAFT v4 for review** · 2026-12-19
+
+v4: made the ZK layer a planned part of the design instead of a footnote —
+sender anonymity plus hidden membership (§3.2b), a K-1..K-4 milestone track
+after the main one, and the v1 constraints that make those proofs land without
+an interface break. The end state is vanilla MLS tooling over an anonymous
+on-chain delivery layer.
 
 v3: resolved the anchor (one registry keyed by `GroupId`), the group-key
 distribution (on-chain, per-epoch, so the transport works without MLS), and
-where validation lives (this layer, with a planned ZK upgrade for in-group
-privacy). v2 aligned the plan with the permissionless key registry.
+where validation lives (this layer). v2 aligned the plan with the permissionless
+key registry.
 
 The goal is one messaging interface with two interchangeable transports:
 
@@ -139,6 +145,11 @@ one transaction.**
 - **No plaintext, ever.** The transport is not trusted with message content: it
   is handed already-encrypted per-recipient payloads and only orders and commits
   them.
+- **The stored record is the proof's public input.** Every field a sender proof
+  would need (group id, epoch, batch commitment, membership root) is stored by
+  v1, even where v1 could get away with less. That is deliberate: it is what
+  lets a proof be *added over an existing commitment* rather than forcing a
+  storage migration (§3.2b).
 
 ### 3.1a Group-key distribution is on chain
 
@@ -208,6 +219,46 @@ without revealing the member set, and the registry contract could check the
 proof instead of trusting a committed list. That is not v1 — it is why v1 keeps
 the check in one place rather than spreading it across transports.
 
+### 3.2b Writing for a ZK layer
+
+The Ethereum transport is built so two ZK proofs can be added **without
+changing the interface or the storage layout**, and this shapes v1 decisions
+rather than being a wish:
+
+1. **Validation proof** (§3.2a): *every member key in this batch is valid and
+   unrevoked* — hides the member set from the sender and from the chain.
+2. **Sender proof**: *some current group member posted this ciphertext* — hides
+   **which** member, replacing the public `from` writer check with a
+   membership proof.
+
+The second proof is what turns the transport into a substrate for **vanilla
+MLS-style tooling**: once the chain accepts "a member wrote this" without
+naming the member, the group record behaves like an anonymous delivery service,
+and an MLS session can ride on top unmodified — order from the chain, sender
+anonymity from the proof, secrecy from MLS itself. Neither proof is in v1, but
+three v1 rules exist to make them land cleanly:
+
+- **Keep decision logic `view` and self-contained.** Authorization and validation
+  are pure functions of public inputs, called from thin non-`view` writers that
+  only move state. Anything that would be inside a circuit is already isolated
+  in one function rather than smeared through the call path.
+- **Write inputs to a state transition as data, not as control flow.** A batch is
+  a declared shape (member set, epoch, commitment, membership root), so a proof
+  can attest to *that shape* without replaying the writer. Nothing branches on
+  caller identity in a way a proof cannot express.
+- **Commit before you post.** Members are identified by `KeyRegistry` key hashes,
+  and a batch commits to its member set before the ciphertext arrives. A
+  membership- or validation-proof therefore has a stable, already-on-chain
+  statement to prove about — the proof is added over an existing commitment
+  rather than retrofitted onto a mutable list.
+
+Concretely, v1 should keep the `from` of a batch as *authorization data the
+writer checks* rather than as the only thing binding a batch to its author, so
+that v2 can swap that check for `verifyProof(senderProof, publicInputs)` with no
+layout change. The public inputs a sender proof needs — group id, epoch, batch
+commitment, current membership root — are exactly the fields §3.1 already
+stores, which is why that section commits to them now.
+
 ### 3.3 Reading
 
 Readers page by (group, epoch) and filter by their own key. The on-chain cursor
@@ -232,9 +283,11 @@ Stated plainly so nobody expects it:
   (an MLS session, or the on-chain group key in §3.1a, which the transport
   distributes but does not itself ratchet).
 - **No sealed sender.** The `from` of an on-chain batch is public. Transport
-  metadata is public by construction; only the payload is private.
+  metadata is public by construction; only the payload is private. The sender
+  proof in §3.2b is what would change this (K-2); v1 keeps the field so the
+  proof can replace the check rather than the shape.
 - **No hidden membership — yet.** The member set lives in the group record. The
-  ZK path in §3.2a is what would eventually hide it; until then, group
+  validation proof in §3.2b is what would hide it (K-1); until then, group
   membership is public.
 
 ## 4. Where the two meet
@@ -265,6 +318,10 @@ The shared conformance suite (vectors, not implementation) pins:
 - **A new member can read only from its join epoch**, and a member that missed
   epochs collects each one it lacks (§3.1a) — the group-key distribution
   contract, which only the Ethereum transport implements today.
+- **The validation and authorship decisions are pure `view` functions of public
+  inputs** (§3.2b), asserted structurally so K-1/K-2 can substitute a proof for
+  the check without touching the writer. This one is about *shape*, not
+  behaviour: it fails if a decision needs state a circuit could not see.
 
 ## 5. Milestones
 
@@ -287,9 +344,43 @@ The shared conformance suite (vectors, not implementation) pins:
   interface; the conformance suite runs on both transports.
 - **M-6 — Tooling.** A minimal CLI/UI that lists groups and reads them via
   either transport, built once.
-- **Later, unscheduled — ZK validation (§3.2a).** Replace the local
-  validate-and-verify step with a proof, so a sender need not reveal the member
-  set and the registry can check a proof rather than trust a committed list.
+
+### ZK track (after the main track)
+
+These are deferred, but the main track is designed so they land without an
+interface break, a storage migration, or a second transport (§3.2b). Each is
+independently shippable.
+
+- **K-1 — Validation proof.** Prove *every member key committed in this batch is
+  valid, unrevoked, and of a pinned kind* without revealing the member set. The
+  circuit's inputs are exactly §3.2a's validation function plus the membership
+  root §3.1 already stores; the writer checks the proof instead of trusting a
+  committed list. Delivers hidden membership for senders and on chain. Gate: the
+  validation function must still be a single `view` function (M-1's shape) — if
+  it has drifted, fix that first.
+- **K-2 — Sender proof.** Prove *some current group member authored this
+  ciphertext* without revealing which. Public inputs: group id, epoch, batch
+  commitment, membership root (all already stored). This is what removes the
+  public `from` from §3.4 and turns the group record into an anonymous delivery
+  service.
+- **K-3 — Vanilla MLS on top.** With K-1 and K-2 in place, run an MLS session
+  unmodified: the chain supplies order and sender anonymity, MLS supplies
+  forward secrecy and post-compromise security. This is the end state the plan
+  is built toward — it is where the two "no forward secrecy / no PCS" caveats in
+  §3.4 stop applying, because MLS provides them rather than the transport.
+- **K-4 — Prove-and-verify in one deployment path.** Bundle the circuits' verifier
+  keys and the registry's proof check so a deployment enables K-1/K-2 with a
+  configuration change, and without K-1/K-2 a group still runs exactly as M-4
+  shipped (fail-open to the current committed-list behaviour, never a broken
+  group).
+
+Design constraints the main track must respect for these to be possible:
+
+- No decision logic in the writer that a circuit could not express (no branching
+  on caller identity as the *only* binding of a batch to its author — §3.2b).
+- No state whose canonical form differs from the data a proof would attest to.
+- Validation and authorization stay `view` and single-sourced; a duplicated
+  check in a second place is a proof that cannot be written.
 
 ## 6. Resolved and open
 
@@ -306,6 +397,10 @@ Decided (v3):
   closed (§3.2a). Deliberately the single place a later ZK validation proof
   would replace, so the stronger in-group privacy guarantee lands in one module
   instead of across transports.
+- **ZK is a planned layer, not a later bolt-on** (§3.2b, §5 K-1..K-4): validation
+  and sender authorship become proofs after the main track, and the main track
+  is shaped so they land without an interface break or storage migration. The
+  end goal is vanilla MLS tooling over an anonymous on-chain delivery layer.
 
 Still open:
 
@@ -329,6 +424,9 @@ Still open:
   key-agreement algorithm as a pinned kind (`<scheme>-ar.<commit>`), letting
   peers negotiate a scheme from chain state alone. Worth adopting once one
   autoresearched scheme is worth standardizing.
-- **ZK validation (v2+ of §3.2a)**: replacing the local validate-and-verify step
-  with a proof so the sender need not reveal the member set, and the registry can
-  check the proof instead of trusting a committed list.
+- **ZK circuit design (K-1..K-4)**: which proving system and where proofs are
+  checked (in the group registry vs a dedicated verifier), how the membership
+  root is maintained so a proof can be made against it cheaply, and whether K-2's
+  sender proof also needs to attest to the epoch's group key. Deferred, but the
+  v1 storage shape (§3.1) is chosen to keep these open rather than foreclose
+  them.
