@@ -1,10 +1,11 @@
 # PLAN: batched private messages on Ethereum — a transport that speaks MLS
 
-Status: **DRAFT v2 for review** · 2026-12-19
+Status: **DRAFT v3 for review** · 2026-12-19
 
-v2: updated for the permissionless key registry (no admin, no verifier
-registry, convention-pinned kinds) and the fail-closed member-key rules it
-forces.
+v3: resolved the anchor (one registry keyed by `GroupId`), the group-key
+distribution (on-chain, per-epoch, so the transport works without MLS), and
+where validation lives (this layer, with a planned ZK upgrade for in-group
+privacy). v2 aligned the plan with the permissionless key registry.
 
 The goal is one messaging interface with two interchangeable transports:
 
@@ -18,7 +19,8 @@ same way `txtx` makes a transaction's rewrite path invisible to its caller. The
 Ethereum transport is deliberately *not* an MLS ciphersuite: it has no
 `TreeKEM` ratchet and no forward-secret state chain, because on-chain state is
 public and permanent. It is rather a **group data layer** with MLS-shaped
-operations, so the shared interface is honest on both sides.
+operations — carrying its own per-epoch group-key distribution (§3.1a) so it
+works standalone — so the shared interface is honest on both sides.
 
 This plan builds on two pieces that already exist:
 
@@ -96,8 +98,8 @@ Design commitments:
   is taken from the registry, not guessed from a string.
 - **A group has a stable id.** `GroupId` is derived from the creator and a
   creation nonce, so it is the same identifier on both transports. The transport
-  binds it to whatever its own anchors are (an MLS group context on one side, a
-  contract address + scope on the other).
+  binds it to its own anchor (an MLS group context on one side, a record in the
+  `GroupId`-keyed group registry on the other — never a contract address, §3.1).
 - **Ciphertext is opaque and authenticated.** The interface passes bytes through
   unchanged. For MLS those bytes are an MLS `PublicMessage`/`PrivateMessage`; for
   Ethereum they are the batched envelope described in §3.
@@ -121,9 +123,13 @@ one transaction.**
 
 ### 3.1 What is on chain
 
-- **Group anchor.** A small contract per group, or one registry keyed by
-  `GroupId`. It holds: the member set (as `KeyRegistry` key hashes), the group's
-  current epoch, and a cursor of processed message ids.
+- **Group anchor: one registry keyed by `GroupId`.** A single shared contract
+  holds every group: the member set (as `KeyRegistry` key hashes), the group's
+  current epoch, the current group key, and a cursor of processed message ids.
+  All groups share one deployment, so creating a group costs a storage write
+  rather than a contract deploy, and readers have one address to watch. A group
+  is addressed by `GroupId` (`keccak256` of creator and creation nonce), never
+  by a contract address, which is what lets the id stay transport-independent.
 - **The batch envelope.** Ciphertexts for all members of one send go into **one
   transaction**. To keep payloads off the hot path, the batch is written to
   calldata and only its commitment (`keccak256` of the serialized batch) is
@@ -133,6 +139,27 @@ one transaction.**
 - **No plaintext, ever.** The transport is not trusted with message content: it
   is handed already-encrypted per-recipient payloads and only orders and commits
   them.
+
+### 3.1a Group-key distribution is on chain
+
+The Ethereum transport **carries its own group-key distribution** rather than
+requiring MLS on the other side. A group's key material is a first-class,
+on-chain, rotating value, so a group works standalone:
+
+- Each group has a **current group key**, published to the registry's group
+  record under an epoch. Advancing the epoch installs the next key.
+- The current group key is itself distributed to members the same way messages
+  are: sealed per member under each member's `KeyRegistry` encryption key, in a
+  batched envelope. A member joins by collecting the sealed key for the current
+  epoch; a member that missed a rotation collects the ones it lacks.
+- Because distribution goes through the same batch shape as messages, the two
+  share the validation, atomicity, and ordering rules below. There is no second
+  mechanism to secure.
+- This is a `SenderKey`-shaped scheme: what it buys is that every member can
+  read the group and the group can rotate without an out-of-band channel. What
+  it does **not** buy is per-pair forward secrecy or post-compromise security —
+  those are the MLS transport's job (§2, §3.4), and a deployment that needs them
+  uses MLS rather than this transport.
 
 ### 3.2 "Batched" precisely
 
@@ -155,17 +182,31 @@ The anchor's member set is a list of `KeyRegistry` key hashes, and the registry
 is permissionless: nothing checked those keys when they were published. Two
 rules follow, and they are part of the transport contract, not advice:
 
-- **Validate on read, fail closed.** Before sealing to a member, the sender
-  re-reads the key from the registry (it may have been revoked or superseded
-  since the member set was written) and validates its bytes for its kind. An
-  invalid or revoked key fails the whole batch rather than being skipped — a
-  silently narrowed batch is a confidentiality bug, not a convenience.
+- **Validate here, in the shared layer, fail closed.** Validation lives in this
+  layer (one implementation, both transports), not in the registry and not
+  per transport. Before sealing to a member, the sender re-reads the key from
+  the registry (it may have been revoked or superseded since the member set was
+  written) and validates its bytes for its kind. An invalid or revoked key fails
+  the whole batch rather than being skipped — a silently narrowed batch is a
+  confidentiality bug, not a convenience.
 - **Establish shared secrets by speaking, not by registering.** Since no
   possession proof exists, membership in the member set is an assertion. A
   member proves control of its key by successfully decrypting and by producing
   the group's next key material when the scheme calls for it. A member that
   never speaks is assumed to have a working key; nothing is lost if it does not,
   beyond that member being unable to read the group.
+
+#### Validation may later become a proof
+
+Keeping validation in this layer is also the migration path to stronger in-group
+privacy. Today the sender reads and checks every member key locally, so the
+sender learns the full membership and every member's key. The whole
+validate-and-verify step is a self-contained function of public inputs (the
+member set, the keys, their kinds), which makes it a candidate for a ZK proof:
+the sender could prove "every member key in this batch is valid and unrevoked"
+without revealing the member set, and the registry contract could check the
+proof instead of trusting a committed list. That is not v1 — it is why v1 keeps
+the check in one place rather than spreading it across transports.
 
 ### 3.3 Reading
 
@@ -180,12 +221,21 @@ Stated plainly so nobody expects it:
 
 - **No forward secrecy from the chain.** On-chain data is permanent. Forward
   secrecy has to come from the key layer above the transport (short-lived keys,
-  scope-scoped keys from `KeyRegistry`), never from the chain forgetting.
+  scope-scoped keys from `KeyRegistry`), never from the chain forgetting. The
+  on-chain group key (§3.1a) rotates, but a compromised past epoch key stays
+  compromised for the ciphertext that epoch produced.
+- **No post-compromise security.** A `SenderKey`-shaped distribution has no
+  healing property: after a key leaks, the group is only as private as its next
+  rotation. MLS's ratchet is what restores security after compromise, and this
+  transport does not have it.
 - **No TreeKEM / ratchet state.** Group keys are managed above the transport
-  (an MLS session, or a simple sender-key scheme the transport does not
-  interpret).
+  (an MLS session, or the on-chain group key in §3.1a, which the transport
+  distributes but does not itself ratchet).
 - **No sealed sender.** The `from` of an on-chain batch is public. Transport
   metadata is public by construction; only the payload is private.
+- **No hidden membership — yet.** The member set lives in the group record. The
+  ZK path in §3.2a is what would eventually hide it; until then, group
+  membership is public.
 
 ## 4. Where the two meet
 
@@ -212,6 +262,9 @@ The shared conformance suite (vectors, not implementation) pins:
   the permissionless registry makes the only revocation signal (§0).
 - **A malformed key for its kind fails the batch** rather than being skipped or
   accepted, pinning the fail-closed rule in §3.2a.
+- **A new member can read only from its join epoch**, and a member that missed
+  epochs collects each one it lacks (§3.1a) — the group-key distribution
+  contract, which only the Ethereum transport implements today.
 
 ## 5. Milestones
 
@@ -225,34 +278,57 @@ The shared conformance suite (vectors, not implementation) pins:
 - **M-3 — Ethereum transport, batched.** Batching multiple sends into one
   transaction; gas measurements; atomic rejection of a bad batch; rotation via
   supersession picked up without re-creating the group.
-- **M-4 — MLS transport.** Adapter over the chosen MLS library behind the same
+- **M-4 — On-chain group-key distribution.** The `GroupId`-keyed group registry
+  and per-epoch group key (§3.1, §3.1a): create a group, seal the current key to
+  every member through the batch path, advance the epoch, and let a member
+  collect the epochs it missed. This is what makes the Ethereum transport usable
+  without MLS on the other side.
+- **M-5 — MLS transport.** Adapter over the chosen MLS library behind the same
   interface; the conformance suite runs on both transports.
-- **M-5 — Tooling.** A minimal CLI/UI that lists groups and reads them via
+- **M-6 — Tooling.** A minimal CLI/UI that lists groups and reads them via
   either transport, built once.
+- **Later, unscheduled — ZK validation (§3.2a).** Replace the local
+  validate-and-verify step with a proof, so a sender need not reveal the member
+  set and the registry can check a proof rather than trust a committed list.
 
-## 6. Open questions
+## 6. Resolved and open
+
+Decided (v3):
+
+- **Group anchor deployment:** **one registry keyed by `GroupId`.** Creates cost
+  a storage write, not a deploy; `GroupId` stays an id, never an address (§3.1).
+- **Group-key distribution:** **the Ethereum transport carries its own**, as a
+  `SenderKey`-shaped per-epoch key sealed to members through the same batch path
+  as messages, so the transport works without MLS on the other side (§3.1a).
+  It does not provide forward secrecy or post-compromise security; MLS remains
+  the choice when those are needed.
+- **Malformed-key validation:** **here**, in the shared layer, once — fail
+  closed (§3.2a). Deliberately the single place a later ZK validation proof
+  would replace, so the stronger in-group privacy guarantee lands in one module
+  instead of across transports.
+
+Still open:
 
 - **MLS library + credential shape** (§2): `openmls` vs `ts-mls`; how SLH-DSA
   and passkey credentials map into an MLS `LeafNode`.
-- **Group anchor deployment**: one contract per group (addressable, costs a
-  deploy) vs one registry keyed by `GroupId` (cheaper, shared). A registry is
-  the natural default; the group contract is the escape hatch.
-- **Epoch semantics on chain**: who advances the epoch, and whether a rejected
-  send advances it. Nothing in the interface depends on the answer.
+- **Epoch semantics on chain**: who may advance the epoch (any member, or the
+  sender of the batch that triggered it), and whether a rejected send advances
+  it. Nothing in the interface depends on the answer, but §3.1a makes it
+  load-bearing for group-key rotation, so it needs a decision before M-3.
+- **Group-key scheme details**: whether the per-epoch key is a single symmetric
+  key or per-sender keys under a shared root, and how a member proves it holds
+  the current epoch when advancing it.
 - **Membership writes**: reusing `KeyRegistry` scopes for membership vs a
-  separate membership set. Scopes are attractive but membership needs ordering,
-  and scope alone cannot express "this key, at this epoch". Likely both: scope
-  selects the traffic class, the anchor keeps the ordered set.
-- **Whether the Ethereum transport should also carry a `SenderKey`-style
-  group-key distribution**, which would let it be used without MLS on the other
-  side — a wiring choice, not an interface change.
+  separate ordered membership set in the group record. Scope selects the traffic
+  class; the record keeps the ordered set, because scope alone cannot express
+  "this key, at this epoch".
 - **Cost**: what a realistic batch costs at today's L1/L2 gas, and whether the
-  commitment-only shape holds up for large groups.
-- **Group algorithm as a kind**: nothing in the registry stops a group from
-  advertising its key-agreement algorithm as a pinned kind
-  (`<scheme>-ar.<commit>`), which would let peers negotiate a scheme discovered
-  from chain state alone. Worth adopting once one autoresearched scheme is
-  worth standardizing; not required by the interface.
-- **Malformed-key policy**: whether validation lives in the shared layer (once)
-  or per transport. The registry cannot enforce it, so someone must; a shared
-  validating wrapper around `recipientKeys` is the cheapest option.
+  commitment-only shape holds up for large groups — now including the per-epoch
+  key distribution, which adds one sealed envelope per member per rotation.
+- **Group algorithm as a kind**: nothing stops a group from advertising its
+  key-agreement algorithm as a pinned kind (`<scheme>-ar.<commit>`), letting
+  peers negotiate a scheme from chain state alone. Worth adopting once one
+  autoresearched scheme is worth standardizing.
+- **ZK validation (v2+ of §3.2a)**: replacing the local validate-and-verify step
+  with a proof so the sender need not reveal the member set, and the registry can
+  check the proof instead of trusting a committed list.
