@@ -335,6 +335,17 @@ The shared conformance suite (vectors, not implementation) pins:
 - **M-3 — Ethereum transport, batched.** Batching multiple sends into one
   transaction; gas measurements; atomic rejection of a bad batch; rotation via
   supersession picked up without re-creating the group.
+  *Done.* `sendBatch(id, plaintexts)` seals N messages to every member and
+  commits once. `messageIndex` is inside the commitment, so a reader reassembles
+  separate sends in author order. `batchShapeErrors` rejects a batch before
+  signing unless every message reaches every member exactly once — atomic, never
+  narrowed. Measured on Anvil (1 member, 8 messages): 1,415,676 gas across 8
+  transactions vs 159,547 in one batch, **88.7% less per message**. Rotation is
+  picked up by `resolveBatch`, which re-reads each member's current key from
+  `KeyRegistry` at send time and refuses the batch if any is missing, revoked,
+  wrong-length, or of an undeclared kind — `RecipientResolutionError` lists every
+  bad recipient. This also closes the M-2 gap where the transport sealed to the
+  member set's stored key material without re-reading the registry.
 - **M-4 — On-chain group-key distribution.** The `GroupId`-keyed group registry
   and per-epoch group key (§3.1, §3.1a): create a group, seal the current key to
   every member through the batch path, advance the epoch, and let a member
