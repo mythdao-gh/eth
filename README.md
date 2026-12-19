@@ -1,24 +1,43 @@
-# firestorm/eth
+# eth workspace
 
-Workspace of five colocated but independent git repositories:
+Cross-repo plan and tooling for the eth stack. Each project is an independent
+repository under [github.com/mythdao-gh](https://github.com/mythdao-gh); this
+repo tracks only the shared plan, docs, and cross-repo scripts.
 
 | Repo | What it is |
 | --- | --- |
-| `sc/` | Token + modular token stack + dashboard (deploy panel, RAILGUN private deploy) |
-| `refuje/` | Withdrawal vault + Rust/TS signing client + recipe system |
-| `sphinc-wallet/` | Simple smart wallet on SLH-DSA (ERC-4337 `Account` + ERC-7821) |
-| `autolift/` | Rewards wallet: `Store`/`Cell` stack (Risc Zero, UMA OOv3) |
-| `wallitify/` | Browser extension merging web wallets into one EIP-1193 provider |
+| [`sc`](https://github.com/mythdao-gh/sc) | Token + modular token stack + dashboard (deploy panel, RAILGUN private deploy) |
+| [`refuje`](https://github.com/mythdao-gh/refuje) | Withdrawal vault + Rust/TS signing client + recipe system |
+| [`sphinc-wallet`](https://github.com/mythdao-gh/sphinc-wallet) | Simple smart wallet on SLH-DSA (ERC-4337 `Account` + ERC-7821) |
+| [`autolift`](https://github.com/mythdao-gh/autolift) | Rewards wallet: `Store`/`Cell` stack (RISC Zero, UMA OOv3) |
+| [`wallitify`](https://github.com/mythdao-gh/wallitify) | Browser extension merging web wallets into one EIP-1193 provider |
+| [`markets`](https://github.com/mythdao-gh/markets) | Prediction markets contracts and site |
+| [`fakeable`](https://github.com/mythdao-gh/fakeable) | `FakeableERC20` base token and factory |
+| [`floret`](https://github.com/mythdao-gh/floret) | Modular object-capability wallet (SES modules, txtx, MV3 + linked hosts) |
+| [`eth-utils`](https://github.com/mythdao-gh/eth-utils) | Shared utilities: `contract-api`, flow encoding, batchcalls, launch, guard, private-rail |
 
-The repos are gitignored here on purpose — each keeps its own history. This
-workspace tracks only the shared plan and cross-repo tooling:
+- **[MASTER-PLAN.md](./MASTER-PLAN.md)** — the living cross-repo plan.
+  Start there.
+- **[PLAN-wallet-delegation.md](./PLAN-wallet-delegation.md)** — ERC-7710/7715
+  delegation plan, with [implementation notes](./docs/wallet-delegation/IMPLEMENTATION.md).
 
-- **[MASTER-PLAN.md](./MASTER-PLAN.md)** — the living cross-repo plan
-  (deployment support, Safe ownership, wallitify smart-wallet support,
-  m3-svelte dashboards). Start there.
-- Root scripts run each repo's suite: `pnpm run test` (aggregates),
-  `pnpm run test:sc`, `test:refuje`, `test:sphinc-wallet`, `test:autolift`,
-  `test:wallitify`.
+## Checkout layout
+
+Several repos resolve their siblings by relative path, so clone them **as
+siblings** using the directory names above. Notably
+`wallitify/extension` imports `@gkgo/flow-encoding` and `@gkgo/ext-build` from
+`../../utils/`, which requires `eth-utils` to be cloned as `utils/`:
+
+```sh
+mkdir eth && cd eth
+git clone https://github.com/mythdao-gh/eth-utils.git utils
+git clone https://github.com/mythdao-gh/wallitify.git
+git clone https://github.com/mythdao-gh/sc.git
+# ... other repos as needed
+```
+
+Repository history excludes build artifacts and `node_modules`; build
+`utils/encoding` and `utils/contract-api` before typechecking `wallitify`.
 
 ## Toolchain (pinned)
 
