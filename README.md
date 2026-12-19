@@ -21,23 +21,43 @@ repo tracks only the shared plan, docs, and cross-repo scripts.
 - **[PLAN-wallet-delegation.md](./PLAN-wallet-delegation.md)** — ERC-7710/7715
   delegation plan, with [implementation notes](./docs/wallet-delegation/IMPLEMENTATION.md).
 
-## Checkout layout
+## Dependency model
 
-Several repos resolve their siblings by relative path, so clone them **as
-siblings** using the directory names above. Notably
-`wallitify/extension` imports `@mythdao/flow-encoding` and `@mythdao/ext-build` from
-`../../utils/`, which requires `eth-utils` to be cloned as `utils/`:
+Each repo is independently clonable. Shared `@mythdao/*` packages are **not**
+consumed by sibling path: they are pinned to a git commit of `eth-utils` and
+fetched remotely.
 
-```sh
-mkdir eth && cd eth
-git clone https://github.com/mythdao-gh/eth-utils.git utils
-git clone https://github.com/mythdao-gh/wallitify.git
-git clone https://github.com/mythdao-gh/sc.git
-# ... other repos as needed
+```jsonc
+"@mythdao/contract-api": "github:mythdao-gh/eth-utils#<sha>&path:/contract-api"
 ```
 
-Repository history excludes build artifacts and `node_modules`; build
-`utils/encoding` and `utils/contract-api` before typechecking `wallitify`.
+npm cannot fetch a subdirectory of a git repo, so **every consumer uses pnpm**
+and sets two things in its own `pnpm-workspace.yaml`:
+
+```yaml
+blockExoticSubdeps: false   # allow the git-hosted subdependency
+allowBuilds:                # native deps that need postinstall
+  blake-hash: true
+  # ...
+```
+
+`eth-utils` ships `contract-api/dist`, so a pinned consumer needs no build step.
+To bump a package, update the SHA in the consumer's `package.json` and reinstall.
+
+### Repos that are fully standalone
+
+`sc`, `refuje`, `markets` (`site/`), `floret`, `sphinc-wallet` (`web/`), and
+`wallitify` install and build from a fresh clone with no sibling repos. Repos
+that need `forge build` first (for their artifacts) say so in their own README.
+
+### Known exception: `autolift/extension`
+
+`autolift/extension` shares **wallitify's extension source files** rather than a
+published package — `scripts/build.mjs` runs `pnpm --filter @mythdao/wallet-stub
+build` inside `../../wallitify`, and several UI entries import
+`wallitify/extension/src/...` directly. It therefore still needs `wallitify`
+cloned as a sibling. Making it standalone would require publishing wallitify's
+extension internals; that is not done yet.
 
 ## Toolchain (pinned)
 
