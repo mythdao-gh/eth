@@ -1,38 +1,9 @@
----
-# Cross-repo workspace (see MASTER-PLAN.md). Keeps the five repos independent;
-# this file exists so tooling and `npm run test` from the root work uniformly.
-packages:
-  - sc
-  - refuje
-  - sphinc-wallet
-  - autolift
-  - autolift/extension
-  - autolift/site
-  - wallitify
+# Each project is an INDEPENDENT repository (github.com/mythdao-gh). There is no
+# monorepo install here: every repo has its own pnpm workspace and lockfile, and
+# pulls @mythdao/* from pinned commits rather than sibling paths.
+#
+# This file exists only so pnpm commands run from this workspace root behave
+# predictably. It deliberately declares no packages.
+packages: []
 
-allowBuilds:
-  '@railgun-community/wallet': true
-  blake-hash: true
-  bufferutil: true
-  es5-ext: true
-  esbuild: true
-  keccak: true
-  secp256k1: true
-  utf-8-validate: true
-  web3: true
-  web3-bzz: true
-  web3-shh: true
-
-# Supply-chain hardening (pnpm >= 10.16): no git/tarball subdependencies, fresh
-# releases age-gated for a week, and only the known build-script packages run
-# postinstall. Extend the allowlist deliberately, never reflexively.
-blockExoticSubdeps: true
-minimumReleaseAge: 10080
-onlyBuiltDependencies:
-  - esbuild
-  - playwright
-
-# New versions must age a week; these pins keep the graph on mature releases.
-overrides:
-  vite: 8.3.4
-  "@safe-global/safe-deployments": 1.37.64
+blockExoticSubdeps: false

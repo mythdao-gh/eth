@@ -25,7 +25,7 @@ repo tracks only the shared plan, docs, and cross-repo scripts.
 
 Several repos resolve their siblings by relative path, so clone them **as
 siblings** using the directory names above. Notably
-`wallitify/extension` imports `@gkgo/flow-encoding` and `@gkgo/ext-build` from
+`wallitify/extension` imports `@mythdao/flow-encoding` and `@mythdao/ext-build` from
 `../../utils/`, which requires `eth-utils` to be cloned as `utils/`:
 
 ```sh

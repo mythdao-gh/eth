@@ -4,12 +4,12 @@
   "version": "0.0.0",
   "description": "Cross-repo workspace for the firestorm/eth projects (see MASTER-PLAN.md).",
   "scripts": {
-    "test:sc": "cd sc && forge test && npm run test:unit",
+    "test:sc": "cd sc && forge test && pnpm run test:unit",
     "test:refuje": "cd refuje && forge test",
     "test:sphinc-wallet": "cd sphinc-wallet && forge test",
     "test:autolift": "cd autolift && forge test && node scripts/check-v2-vectors.mjs",
     "test:wallitify": "cd wallitify && pnpm -r test && pnpm -r typecheck",
-    "test:forge": "npm run test:sc --silent || true && npm run test:refuje && npm run test:sphinc-wallet && npm run test:autolift",
-    "test": "npm run test:forge && npm run test:wallitify"
+    "test:forge": "pnpm run test:sc && pnpm run test:refuje && pnpm run test:sphinc-wallet && pnpm run test:autolift",
+    "test": "pnpm run test:forge && pnpm run test:wallitify"
   }
 }
