@@ -378,6 +378,15 @@ The shared conformance suite (vectors, not implementation) pins:
   of §3.2a's "seal to the right recipient".
 - **M-6 — Tooling.** A minimal CLI/UI that lists groups and reads them via
   either transport, built once.
+  *Done.* `myth-msg` (`node dist/cli-main.js`), configured by env vars: `list`,
+  `create`, `describe`, `send`, `read`. Verified end to end against Anvil across
+  separate process invocations (create → two sends → read returns both messages).
+  State is a JSON file with 0600 permissions, holding posted batches so `read`
+  verifies calldata against the commitment without an indexer. The default cipher
+  is pass-through and every confidentiality-implying command warns about it. MLS
+  groups are listed and described but not read: a ratchet tree cannot be rebuilt
+  from a JSON file, and how to persist it is a design decision this tool does not
+  make.
 
 ### ZK track (after the main track)
 
