@@ -363,6 +363,19 @@ The shared conformance suite (vectors, not implementation) pins:
   chain's commitment — a mismatch means the member missed a rotation.
 - **M-5 — MLS transport.** Adapter over the chosen MLS library behind the same
   interface; the conformance suite runs on both transports.
+  *Done.* `MlsTransport` over `ts-mls` (RFC 9420, optional peer dependency).
+  Resolved both open points from §2: `ts-mls` is the reference library, and an
+  MLS credential carries the account address as a basic identity (no
+  passkey/SLH-DSA credential type yet). The suite now runs green on both
+  transports, and forcing that exposed three on-chain assumptions baked into it:
+  epochs start at zero (MLS runs a commit per member), one membership change
+  advances the epoch by exactly one, and a member can read messages addressed to
+  it including its own. The first two are transport-specific counters, now
+  asserted as monotonic; the third is real — MLS cannot re-decrypt its own
+  ciphertext, so the transport keeps sent and read plaintexts to preserve the
+  interface's read contract. Membership requires a published key package and an
+  explicit join from a Welcome carrying the ratchet tree, which is the MLS shape
+  of §3.2a's "seal to the right recipient".
 - **M-6 — Tooling.** A minimal CLI/UI that lists groups and reads them via
   either transport, built once.
 
