@@ -7,9 +7,16 @@ canonical digest in Solidity/JS/Rust (pinned cross-language vector), and the
 Ziren aggregate-proof guest/host (two inner proofs verified through the
 deferred-proof syscall; aggregate proof generated and natively verified;
 409,379 instructions; committed batch digest matches). The hub-backed
-messaging gate is in `@mythdao/messaging` (`hubProofGate`). Not yet done:
-on-chain compact-shrink of the aggregate proof (same exporter/verifier path as
-K-1), and a leanVM stage-3 fixture run (adapter tested with a mock only).
+messaging gate is in `@mythdao/messaging` (`hubProofGate`). Also done: the leanVM adapter passes a **real** stage-3 fixture end-to-end
+(`relaned/tools/risc0-verify/evm/test/AttestAdapter.t.sol`: real
+`Stage3Verifier` + 145 KB `s3_stmt.bin`, accepts the proven statement, refuses
+any other). `ZIREN_SHRINK=1` produces, natively verifies, and exports the aggregate's
+compact-shrink (Keccak-256/WHIR) proof: 398,338 bytes, ~48 min, public values
+exactly the 32-byte batch digest, `sha256(batchDigest) = 0x0f04a712…b7f2195`
+(`eth-utils/attest/vectors/aggregate_shrink.bin`). Remaining: the Anvil
+verify transaction over that packet, which reuses the K-1 OPSuccinct
+`ziren-shrink-verifier` build (recipe in messaging `docs/ZIREN-K-SERIES.md`;
+that build lived in /tmp and is not currently provisioned).
 
 One generic, messaging-agnostic proof attests a *set of statements*. Each
 statement is a claim some proof system has already proven (a Ziren batch
@@ -49,10 +56,13 @@ Nothing in this is messaging-specific. Messaging is the first consumer.
 
 ## 2. Data model
 
-- **programId** (`bytes32`): identifies the proof backend + program. For Ziren,
-  `keccak256("ziren:vk:" || programVKey)`; for leanVM stage-3, the three fixed
-  roots (`expectedS3RootFixed`, `expectedS2RootFixed`, `expectedS1VkDigest`)
-  hashed together; any backend just defines a domain-tagged id.
+- **programId** (`bytes32`): identifies the proof backend + program. For Ziren
+  it **is** `programVKey` (`vk.bytes32()`, the 8 KoalaBear words of
+  `hash_u32()` folded base 2^31) — the same value the on-chain terminal takes,
+  so the hub key, the adapter's `programVKey`, and the verifier argument are
+  one identifier. (An earlier design used `keccak256("ziren:vk:" || programVKey)`;
+  unifying on the vkey removed a translation step and a class of mismatch bugs.)
+  For leanVM stage-3, the three fixed roots; any backend defines its own.
 - **statementDigest** (`bytes32`): the digest of the statement the inner proof
   attests to. Ziren: `sha256(committed public-values body)`; leanVM: the
   public input's 32-byte digest.
