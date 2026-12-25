@@ -1,6 +1,6 @@
 # PLAN: blobvernance — public-data commitments, futarchy, Lean-in-zkVM verification
 
-**Status:** v1.3 · 2026-12-25 (PR-1, PR-2 landed; PR-3 registry+host landed) · workstream: `~/Code/blobvernance/`
+**Status:** v1.4 · 2026-12-25 (PR-1/PR-2 complete incl. F-3; PR-3 registry + host + rv64-by-emulation guest) · workstream: `~/Code/blobvernance/`
 **Scope:** three PRs across `eth-utils` and `markets`, plus the `eth` superproject plan
 
 **Goal in one line.** Make external contribution safe: commit public data cheaply
@@ -351,8 +351,10 @@ along the existing `ApplyCore`-style seam.
 - [x] F-2 `Futarchy.t.sol`: pass, fail, `Undecided` (thin market), no-double-execute,
       odds frozen at `T`, and a manipulation case (a large one-sided deposit
       moves the odds and costs the deposit when wrong). 11 new tests.
-- [ ] F-3 dApp readout (optionally a page): decision state, both odds, the
-      execution target.
+- [x] F-3 dApp readout: `site/src/futarchy.ts` reads a decision (pinned config +
+      verdict), renders the frozen odds as p(good) percentages with decide/execute
+      buttons; `e2e/futarchy.test.mjs` drives two decisions on fresh anvil (one
+      passes, one fails). `markets-futarchy` `ac1c667`.
 - [x] F-4 `markets/PLAN-futarchy.md` slice (a `README.md` section is folded in).
 
 **Definition of done (PR-2):** `forge test` green including the existing 27
@@ -418,18 +420,26 @@ hash-based prover" gives the *outer* proof, not the host for the Lean guest.
 
 The plan therefore:
 
-- [ ] L-0.1 Pick the guest host from the rv64 candidates: **SP1** (rv64, Rust
+- [x] L-0.1 **Resolved by in-VM emulation**: the guest host is Ziren itself — a
+      32-bit guest that *emulates* a 64-bit machine (see L-0.2a), so no rv64
+      zkVM toolchain is needed. Original candidate text kept for the record: **SP1** (rv64, Rust
       std guests; its RV-64 chips are themselves Lean-verified — `sp1-lean`),
       **ZisK** (rv64ima, follows the EF zkVM standards), **leanVM** (rv64im,
       hash-based/PQ, but `no_std`, memory-mapped, continuations still planned).
       Deliverable: a decision row in the change log with the reason.
+- [x] L-0.1a RV64IM emulator + Ziren guest (`attest/rust/rv64-emu`,
+      `attest-rv64-guest`, `attest-rv64-host`): the 32-bit guest runs an rv64 ELF
+      by emulation and commits `(ok, exit_code)`. Measured: a real rustc-built
+      rv64 ELF (1400 B, exits 42) runs in the Ziren guest in **66,101
+      instructions**; a non-ELF is rejected. `utils-lean-zk` `c8b682b`; 5 unit
+      tests + the real-ELF test. This removes the rv64-toolchain blocker.
 - [ ] L-0.2 Spike: cross-compile `leanchecker` (or the minimal kernel harness)
       for the chosen guest, check a *small* export (a few declarations) and
       record cycles, memory, proof time. **Gate:** if the canonical checker
-      cannot run in any rv64 guest within a stated budget, stop and report —
-      do not substitute a re-implementation silently. Named fallbacks if the
-      gate fails: (a) an *independent* checker compiled to the guest (nanoda),
-      labelled as such, or (b) a narrower fragment.
+      cannot run in the guest within a stated budget, stop and report —
+      do not substitute a re-implementation silently. The emulator path (L-0.1a)
+      is the host; the remaining unknown is the instruction count of the real
+      checker under it.
 - [ ] L-0.3 Outer framing: the inner proof is the guest's, the outer proof is
       the existing batching (`attest`'s aggregator) where the backends match;
       Ziren stays the *aggregation* backend for Ziren-shaped inner proofs.
@@ -569,6 +579,7 @@ verification — with the boundary doc stating exactly what is and is not proven
 | Date | Change |
 | --- | --- |
 | 2026-12-25 | v1: three PRs, four worktrees; PR-1 commitment core with the transport/commitment split; PR-2 futarchy on the existing markets core; PR-3 canonical Lean kernel in an rv64 zkVM (Ziren 32-bit constraint recorded as Milestone 0). |
+| 2026-12-25 | v1.4: F-3 futarchy readout landed (tests included); PR-3's guest unblocked by in-VM emulation — `rv64-emu` runs a real rv64 ELF inside the Ziren guest (66,101 instructions, exit 42), so no rv64 zkVM toolchain is needed. |
 | 2026-12-25 | v1.3: PR-1 (`utils-blobs` 7e78c72), PR-2 (`markets-futarchy` bcb8787), PR-3 registry+host (`utils-lean-zk` ddb019c) implemented; the Lean export→check pipeline is measured on the host (6,452,988 lines, ACCEPTED); the rv64 guest proof is gated on the Milestone 0 toolchain. |
 | 2026-12-25 | v1.2: undici-types bumped to 6.19.2 (attested); the 3 railgun pins are not bumpable within their parents' ranges — vendored-upgrade task queued in `utils/LINK-OUTBOX.md` and relayed over pi-link. |
 | 2026-12-25 | v1.1: B-0 added — `minimumReleaseAge: 10080` + `trustPolicy: no-downgrade` in `eth-utils/pnpm-workspace.yaml` and the `eth` superproject, with 4 excluded pins; `blockExoticSubdeps` stays `false` (git-hosted `@mythdao/*` subdeps). |
