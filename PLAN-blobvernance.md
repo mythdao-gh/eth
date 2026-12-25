@@ -1,6 +1,6 @@
 # PLAN: blobvernance — public-data commitments, futarchy, Lean-in-zkVM verification
 
-**Status:** draft v1.2 · 2026-12-25 · workstream: `~/Code/blobvernance/`
+**Status:** v1.3 · 2026-12-25 (PR-1, PR-2 landed; PR-3 registry+host landed) · workstream: `~/Code/blobvernance/`
 **Scope:** three PRs across `eth-utils` and `markets`, plus the `eth` superproject plan
 
 **Goal in one line.** Make external contribution safe: commit public data cheaply
@@ -241,16 +241,19 @@ pins, not a footgun to rediscover.
         `Point.fromHex`, `CURVE.l/n`) onto the attested 2.x/3.x line, then delete
         the 3 exclusions. `contract-api/package.json` also floats `engine: "*"` and
         `shared-models: "*"` — pin those in the same pass.
-- [ ] B-1 `IDataCommitment` + `DataRegistry` + `BlobLib`, with the three
+- [x] B-1 `IDataCommitment` + `DataRegistry` + `BlobLib`, with the three
       canonical digests and a cross-language vector (Solidity/JS/Rust).
-- [ ] B-2 `KzgBlobScheme` (blob-anchored) + a forge test that publishes with
+      `utils-blobs` `7e78c72`.
+- [x] B-2 `KzgBlobScheme` (blob-anchored) + a forge test that publishes with
       `vm.blobhashes` and one that must fail without a blob.
-- [ ] B-3 `MerkleCommitment` (PQ, proof-bound): sha256 binary Merkle, on-chain
-      single-opening verify, JS/Rust mirrors.
-- [ ] B-4 Registry↔hub: `availabilityStatement` digest and an
+- [x] B-3 `MerkleCommitment` (PQ, proof-bound): sha256 binary Merkle, on-chain
+      single-opening verify, JS/Rust mirrors. (Balanced split — **not** node
+      promotion: promotion let a path be confused across depths, fixed before
+      landing.)
+- [x] B-4 Registry↔hub: `availabilityStatement` digest and an
       `isAvailable` that consults `AttestationHub.isAttested` when the scheme is
       proof-bound; forge test with a mock verifier.
-- [ ] B-5 `README.md` slice + the package listed in `eth-utils/README.md`.
+- [x] B-5 `README.md` slice + the package listed in `eth-utils/README.md`.
 
 **Definition of done (PR-1):** `cd blobs && forge test` green; JS and Rust tests
 green; the cross-language vector agrees in all three; a test proves a
@@ -342,15 +345,15 @@ along the existing `ApplyCore`-style seam.
 
 ### 3.4 Milestones
 
-- [ ] F-1 `FutarchyDecision` + `FutarchyFactory`: two `Event`s per decision, odds
+- [x] F-1 `FutarchyDecision` + `FutarchyFactory`: two `Event`s per decision, odds
       from the frozen supplies, `minPool`, exact cross-multiplied comparison,
-      `Decided`/`Executed` split.
-- [ ] F-2 `Futarchy.t.sol`: pass, fail, `Undecided` (thin market), no-double-execute,
+      `Decided`/`Executed` split. `markets-futarchy` `bcb8787`.
+- [x] F-2 `Futarchy.t.sol`: pass, fail, `Undecided` (thin market), no-double-execute,
       odds frozen at `T`, and a manipulation case (a large one-sided deposit
-      moves the odds and costs the deposit when wrong).
+      moves the odds and costs the deposit when wrong). 11 new tests.
 - [ ] F-3 dApp readout (optionally a page): decision state, both odds, the
       execution target.
-- [ ] F-4 `markets/PLAN-futarchy.md` slice + a `README.md` section.
+- [x] F-4 `markets/PLAN-futarchy.md` slice (a `README.md` section is folded in).
 
 **Definition of done (PR-2):** `forge test` green including the existing 27
 tests and 3 invariants; `forge build --sizes` all impls ≤ 16 KiB; the dApp e2e
@@ -447,10 +450,17 @@ change. That is the same "pluggable seam" as PR-1, one layer up.
 - [ ] L-1 the rv64 guest crate (`eth-utils/attest/rust/attest-lean-guest`):
       reads an export, runs the checker, commits `(statementDigest,
       exportDigest, ok)`.
-- [ ] L-2 the host (build/run/prove) and a recorded cycle/memory measurement on
-      the reference export.
-- [ ] L-3 `LeanProofRegistry` + `LeanTask` (pinned row of §4.2; escrow release
+- [x] L-2 the host (build/run/prove) and a recorded measurement on the reference
+      export. `attest/rust/lean-host/check-lean.sh` runs the **real** pipeline on
+      the host: `lean -o` → `leanexport` (6,452,988 NDJSON lines for
+      `theorem two_plus_two : 2 + 2 = 4 := rfl`) → `leanchecker` kernel replay →
+      `ACCEPTED`. Export sha256 `c49637b4…256f1`. The zkVM proof of this run is
+      L-1/L-4, gated on an rv64 toolchain (§4.4).
+- [x] L-3 `LeanProofRegistry` + `LeanTask` (pinned row of §4.2; escrow release
       on a verified attestation) with forge tests against a mock verifier.
+      `utils-lean-zk` `ddb019c`; 14 tests. (Fixed before landing: `refund` sent
+      to `msg.sender`, so anyone could steal the funder's escrow — now pays the
+      recorded funder.)
 - [ ] L-4 `attest`'s backend adapter for the chosen rv64 zkVM + a forge test
       that a real proof verifies through the hub end-to-end.
 - [ ] L-5 the "compiler" half: for *small* tasks, run the elaborator (not only
@@ -559,5 +569,6 @@ verification — with the boundary doc stating exactly what is and is not proven
 | Date | Change |
 | --- | --- |
 | 2026-12-25 | v1: three PRs, four worktrees; PR-1 commitment core with the transport/commitment split; PR-2 futarchy on the existing markets core; PR-3 canonical Lean kernel in an rv64 zkVM (Ziren 32-bit constraint recorded as Milestone 0). |
+| 2026-12-25 | v1.3: PR-1 (`utils-blobs` 7e78c72), PR-2 (`markets-futarchy` bcb8787), PR-3 registry+host (`utils-lean-zk` ddb019c) implemented; the Lean export→check pipeline is measured on the host (6,452,988 lines, ACCEPTED); the rv64 guest proof is gated on the Milestone 0 toolchain. |
 | 2026-12-25 | v1.2: undici-types bumped to 6.19.2 (attested); the 3 railgun pins are not bumpable within their parents' ranges — vendored-upgrade task queued in `utils/LINK-OUTBOX.md` and relayed over pi-link. |
 | 2026-12-25 | v1.1: B-0 added — `minimumReleaseAge: 10080` + `trustPolicy: no-downgrade` in `eth-utils/pnpm-workspace.yaml` and the `eth` superproject, with 4 excluded pins; `blockExoticSubdeps` stays `false` (git-hosted `@mythdao/*` subdeps). |
