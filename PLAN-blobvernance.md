@@ -1,6 +1,6 @@
 # PLAN: blobvernance — public-data commitments, futarchy, Lean-in-zkVM verification
 
-**Status:** draft v1 · 2026-12-25 · workstream: `~/Code/blobvernance/`
+**Status:** draft v1.1 · 2026-12-25 · workstream: `~/Code/blobvernance/`
 **Scope:** three PRs across `eth-utils` and `markets`, plus the `eth` superproject plan
 
 **Goal in one line.** Make external contribution safe: commit public data cheaply
@@ -219,6 +219,18 @@ pins, not a footgun to rediscover.
 
 ### 2.6 Milestones
 
+- [x] B-0 Supply-chain hardening in `eth-utils/pnpm-workspace.yaml` (config only, do it
+      first so every later install is policed): `minimumReleaseAge: 10080` (7 days),
+      `trustPolicy: no-downgrade` with a 4-entry `trustPolicyExclude` (below).
+      `blockExoticSubdeps` stays `false` — every `@mythdao/*` dep is a git-hosted
+      subdirectory package (`eth/README.md` "Dependency model"), and `true` would
+      refuse them. Verified: `pnpm install --lockfile-only --ignore-scripts` passes
+      supply-chain policy for all 930 lockfile entries on pnpm 11.8.0.
+      - **Excluded pins** (already in `pnpm-lock.yaml`, flagged as possible takeover;
+        each is transitive and old, so we do not bump them in this PR — a follow-up
+        task is to re-resolve and delete the exclusions):
+        `@noble/ed25519@1.7.5`, `@noble/secp256k1@1.7.2`,
+        `@railgun-community/waku-broadcaster-client-web@10.0.1`, `undici-types@6.19.8`.
 - [ ] B-1 `IDataCommitment` + `DataRegistry` + `BlobLib`, with the three
       canonical digests and a cross-language vector (Solidity/JS/Rust).
 - [ ] B-2 `KzgBlobScheme` (blob-anchored) + a forge test that publishes with
@@ -537,3 +549,4 @@ verification — with the boundary doc stating exactly what is and is not proven
 | Date | Change |
 | --- | --- |
 | 2026-12-25 | v1: three PRs, four worktrees; PR-1 commitment core with the transport/commitment split; PR-2 futarchy on the existing markets core; PR-3 canonical Lean kernel in an rv64 zkVM (Ziren 32-bit constraint recorded as Milestone 0). |
+| 2026-12-25 | v1.1: B-0 added — `minimumReleaseAge: 10080` + `trustPolicy: no-downgrade` in `eth-utils/pnpm-workspace.yaml` and the `eth` superproject, with 4 excluded pins; `blockExoticSubdeps` stays `false` (git-hosted `@mythdao/*` subdeps). |
