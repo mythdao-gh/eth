@@ -13,10 +13,15 @@ messaging gate is in `@mythdao/messaging` (`hubProofGate`). Also done: the leanV
 any other). `ZIREN_SHRINK=1` produces, natively verifies, and exports the aggregate's
 compact-shrink (Keccak-256/WHIR) proof: 398,338 bytes, ~48 min, public values
 exactly the 32-byte batch digest, `sha256(batchDigest) = 0x0f04a712…b7f2195`
-(`eth-utils/attest/vectors/aggregate_shrink.bin`). Remaining: the Anvil
-verify transaction over that packet, which reuses the K-1 OPSuccinct
-`ziren-shrink-verifier` build (recipe in messaging `docs/ZIREN-K-SERIES.md`;
-that build lived in /tmp and is not currently provisioned).
+(`eth-utils/attest/vectors/aggregate_shrink.bin`). **On-chain verification done (2026-12-25):** built the hash-based terminal
+(ProjectZKM/OPSuccinct `ziren-shrink-verifier`, 37 kernels + WHIR tail +
+closing, 43 contracts, 141,407,940 gas deployment) at the matching Ziren
+`a9322c2` revision and verified the aggregate packet on capped Osaka Anvil:
+**15,315,571 gas** one transaction (91.3% of the EIP-7825 cap, fits mainnet,
+tx `0x35821a27…bbec`). The terminal's accepted `outputDigest` is exactly
+`sha256(batchDigest)` — what the attestation adapter computes. Negative checks
+on the same deployment: tampered packet, wrong `programVKey`
+(`WrongProgramVKey`), and wrong `outputDigest` all revert.
 
 One generic, messaging-agnostic proof attests a *set of statements*. Each
 statement is a claim some proof system has already proven (a Ziren batch
