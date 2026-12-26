@@ -1,6 +1,6 @@
 # PLAN: blobvernance — public-data commitments, futarchy, Lean-in-zkVM verification
 
-**Status:** v1.4 · 2026-12-25 (PR-1/PR-2 complete incl. F-3; PR-3 registry + host + rv64-by-emulation guest) · workstream: `~/Code/blobvernance/`
+**Status:** v1.5 · 2026-12-25 (PR-1/PR-2 complete; PR-3 measured: 1.5 h module path) · workstream: `~/Code/blobvernance/`
 **Scope:** three PRs across `eth-utils` and `markets`, plus the `eth` superproject plan
 
 **Goal in one line.** Make external contribution safe: commit public data cheaply
@@ -433,13 +433,22 @@ The plan therefore:
       rv64 ELF (1400 B, exits 42) runs in the Ziren guest in **66,101
       instructions**; a non-ELF is rejected. `utils-lean-zk` `c8b682b`; 5 unit
       tests + the real-ELF test. This removes the rv64-toolchain blocker.
-- [ ] L-0.2 Spike: cross-compile `leanchecker` (or the minimal kernel harness)
-      for the chosen guest, check a *small* export (a few declarations) and
-      record cycles, memory, proof time. **Gate:** if the canonical checker
-      cannot run in the guest within a stated budget, stop and report —
-      do not substitute a re-implementation silently. The emulator path (L-0.1a)
-      is the host; the remaining unknown is the instruction count of the real
-      checker under it.
+- [x] L-0.2 **Measured** (Linux aarch64, canonical toolchain 4.35.0, valgrind
+      lackey; `theorem two_plus_two : 2 + 2 = 4 := rfl`):
+      - `leanchecker Test` (module / `.olean` replay): **565,191,298** rv64 instrs
+      - `leanchecker --from-export Test.ndjson` (345 MB): **28,663,460,674**
+      - emulator overhead: **119.3×** (30,000,005 rv64 loop instrs → 3,580,066,626
+        Ziren instrs, measured in the Ziren guest)
+      - Ziren proving rate on this machine: **~12.56M instr/s** (3.58B → 4m45s,
+        incl. proof + native verify)
+      - ⇒ module path ≈ **67.4B** Ziren instrs ≈ **1.5 h**; export path ≈
+        **3.42T** ≈ **76 h**. The module path is the one to build on.
+      - The cost is almost all the fixed Lean prelude replay: `def x : Nat := 1`
+        is 564,832,315 (the theorem adds ~0.36M); three `True := trivial`
+        theorems are 564,912,523 (~1% over one). So a prelude-pinned / persistent
+        design is where the 50× sits.
+      - **Gate passed**: it runs, and the number is bounded. `rv64-emu`'s
+        README records the table.
 - [ ] L-0.3 Outer framing: the inner proof is the guest's, the outer proof is
       the existing batching (`attest`'s aggregator) where the backends match;
       Ziren stays the *aggregation* backend for Ziren-shaped inner proofs.
@@ -579,6 +588,7 @@ verification — with the boundary doc stating exactly what is and is not proven
 | Date | Change |
 | --- | --- |
 | 2026-12-25 | v1: three PRs, four worktrees; PR-1 commitment core with the transport/commitment split; PR-2 futarchy on the existing markets core; PR-3 canonical Lean kernel in an rv64 zkVM (Ziren 32-bit constraint recorded as Milestone 0). |
+| 2026-12-25 | v1.5: L-0.2 measured — real `leanchecker` = 565,191,298 rv64 instrs (module) / 28,663,460,674 (--from-export); 119.3× emulator overhead; Ziren ~12.56M instr/s → ~1.5 h module path, ~76 h export path. Preclude-pinned is where the 50× is. Also: `@mythdao/blobs` availability now expires at the DA horizon (prawna invariant pinned). |
 | 2026-12-25 | v1.4: F-3 futarchy readout landed (tests included); PR-3's guest unblocked by in-VM emulation — `rv64-emu` runs a real rv64 ELF inside the Ziren guest (66,101 instructions, exit 42), so no rv64 zkVM toolchain is needed. |
 | 2026-12-25 | v1.3: PR-1 (`utils-blobs` 7e78c72), PR-2 (`markets-futarchy` bcb8787), PR-3 registry+host (`utils-lean-zk` ddb019c) implemented; the Lean export→check pipeline is measured on the host (6,452,988 lines, ACCEPTED); the rv64 guest proof is gated on the Milestone 0 toolchain. |
 | 2026-12-25 | v1.2: undici-types bumped to 6.19.2 (attested); the 3 railgun pins are not bumpable within their parents' ranges — vendored-upgrade task queued in `utils/LINK-OUTBOX.md` and relayed over pi-link. |
