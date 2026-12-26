@@ -149,181 +149,233 @@ isModuleType`, install/uninstall, `accountId`, `supportsModule`,
 
 ## 1. The design
 
-Three layers, so that a validator works for every account and the common code
-lives once.
+The account is a **thin, user-mutable shell around pluggable parts**: one
+backend slot (Frames or ERC-4337, switchable by the user), plus a set of
+ERC-7579 modules and shared libraries for the components every account needs
+(validation, execution, delegation, hooks, payment). Nothing is forked per
+account kind.
 
 ```
-   ┌───────────────────────────────────────────────────────────────┐
-   │  account (any: WotsCAccount, sphinc Wallet, 7702 delegate,   │
-   │           keyed default-code account, a Safe-shaped account)  │
-   │                                                               │
-   │  frames path:                                                 │
-   │    VERIFY frame → account.verify(data)                        │
-   │       └─ STATICCALL → frame-validator module (type 11)        │
-   │            returns approvalMode (0..3)                        │
-   │       └─ account masks + policy-checks → APPROVE(scope)       │
-   │    SENDER frames → (contract route) account.execute(...)      │
-   │                 → (protocol route) direct calls               │
-   └───────────────────────────────────────────────────────────────┘
-              │ DELEGATECALL (shared, once, immutable)
-              ▼
-   ┌───────────────────────────────────────────────────────────────┐
-   │  shared frame library (the delegatecall target)               │
-   │    FrameAccountLib.verify(...)      the ERC-8286 flow          │
-   │    FrameIntrospection.sol           TXPARAM/FRAMEPARAM readers │
-   │    FrameApprove.sol                 the APPROVE emitter (Yul)  │
-   │    FrameModes.sol                   execution-mode table       │
-   │    FrameValidatorBase.sol           IERC7579Module + type 11   │
-   └───────────────────────────────────────────────────────────────┘
-              ▲ plugged in as a module (STATICCALL, stateless)
-   ┌───────────────────────────────────────────────────────────────┐
-   │  validator modules (type 11), one per signature scheme:       │
-   │    WotsCFrameValidator       (our rotating WOTS+C)            │
-   │    EcdsaFrameValidator       (SECP256K1 protocol verifier)    │
-   │    Erc1271FrameValidator     (any contract signer)            │
-   │    MultisigFrameValidator    (threshold over claims)          │
-   │    PasskeyFrameValidator     (P256)                           │
-   └───────────────────────────────────────────────────────────────┘
+                     ┌──────────────────────────────────────────────┐
+                     │  Account  (thin, plain + ERC-1967 proxy)     │
+                     │   entrypoints are stable selectors:          │
+                     │     verify(bytes)            (frames)        │
+                     │     validateUserOp(...)      (4337)          │
+                     │     execute(...) executeFromExecutor(...)    │
+                     │   no owner, no admin                         │
+                     └──────────────────────┬───────────────────────┘
+                                            │ DELEGATECALL into the
+                                            │ user-mutable backend slot
+                     ┌──────────────────────▼───────────────────────┐
+                     │  validation backend (switchable)             │
+                     │    FramesBackend   (EIP-8141 / ERC-8286)     │
+                     │    Erc4337Backend  (ERC-4337 EntryPoint)     │
+                     │    (future: EIP-7701, …)                     │
+                     └───────┬──────────────────────┬───────────────┘
+                             │ STATICCALL           │ DELEGATECALL
+                     ┌───────▼────────┐    ┌────────▼──────────────────┐
+                     │ modules        │    │ shared component libraries│
+                     │  type 1/11     │    │  exec · delegation · hooks│
+                     │  validators    │    │  nonce · introspection    │
+                     │  type 2 exec   │    │  ops seam (IFrameOps)     │
+                     │  type 6 fallback│   └───────────────────────────┘
+                     │  type 4 hooks  │
+                     └────────────────┘
 ```
 
-### 1.1 The pluggable seam (the module interface)
+### 1.1 The user-mutable backend slot (the delegatecall target)
 
-The Erc-7579 `IERC7579Module` + `IFrameValidator` (ERC-8286 type **11**) is
-the plug. One module per signature scheme. Every account implements the same
-three-method adapter (`verify`, `supportsApprovalMode`, `executionRoute`) and
-the same `supportsExecutionMode`.
+One storage slot on the account holds an **implementation address**. Every
+account entrypoint delegatecalls into it:
 
-- A **validator** returns a `uint8 approvalMode`; it never approves itself.
-- The **account** is the only caller of `APPROVE` (a delegatecall into the
-  shared library, or a small in-account stub).
-- Protocol-dispatched (`0x00`) accounts keep only a validator; they have no
-  `execute`. Contract-dispatched (`0x01`) accounts reuse ERC-7579 `execute`.
+- `FramesBackend` implements the ERC-8286 flow: `verify(bytes)` reads the
+  frame index and allowed scope by introspection (`TXPARAM`/`FRAMEPARAM`),
+  STATICCALLs the selected type-11 validator, masks with the allowed scope,
+  checks the SENDER-frame modes and the execution route, reverts on
+  `APPROVE_NONE` and otherwise emits `APPROVE` once.
+- `Erc4337Backend` implements ERC-4337: `validateUserOp` verifies the
+  userOp signature through the same validator set and returns
+  `validationData`; `execute` runs the operation through the shared
+  execution library.
+- Anything else later (EIP-7701 native AA, a next-spec frames version) is
+  just another implementation contract.
 
-### 1.2 The shared delegatecall target (the "common components")
+Why a **mutable** slot, and not "one canonical delegatecall target":
 
-Everything an account needs to implement the ERC-8286 flow without
-re-implementing it is **one immutable, stateless library contract**, and
-accounts **delegatecall** into it from inside their VERIFY frame:
+- **Pre-release adoption.** EIP-8141 is a moving draft (fees, signature hash,
+  opcodes changed in December). A user can switch the account's backend to a
+  new `FramesBackend` revision the day it lands, or back to `Erc4337Backend`
+  if the fork slips, with the same account address and state. No migration.
+- **Stock-Foundry testability.** The whole account — modules, delegation,
+  hooks, execution, ERC-7579 lifecycle — runs on stock Foundry through
+  `Erc4337Backend`, and the `FramesBackend` logic runs through an
+  `IFrameOps` seam (§1.7). The frames path only needs the patched EVM at the
+  last mile (real `APPROVE`/`TXPARAM` execution), not to develop or test the
+  account.
+- **Same delegatecall semantics.** `DELEGATECALL` preserves `address(this)`,
+  so both backends execute *as the account* — which is exactly what
+  EIP-8141's `APPROVE` requires (`ADDRESS == resolved_target`) — and the swap
+  costs one storage write.
 
-- `FrameAccountLib` (the delegatecall target) does, under the account's own
-  `ADDRESS` (so its `APPROVE` passes the `ADDRESS == resolved_target` check):
-  1. reads `frameIndex = TXPARAM(CURRENT_FRAME_INDEX)` and
-     `allowedScope = FRAMEPARAM(frameIndex, ALLOWED_SCOPE)`;
-  2. calls the selected module via `STATICCALL` → `approvalMode`;
-  3. masks `approvalMode &= allowedScope`;
-  4. if the execution bit is set, checks the SENDER-frame modes against
-     `supportsExecutionMode` and the execution route (protocol vs contract:
-     every SENDER frame must resolve to the account for the contract route);
-     clears the execution bit on any mismatch;
-  5. if the result is `NONE`, reverts; else executes the `APPROVE` opcode once
-     with the result.
-- The account's `verify(bytes data)` is then a ~20-line delegatecall into
-  `FrameAccountLib`, plus its ERC-7579 module-install surface.
-- The shared **introspection**, **mode table**, and **validator base** are
-  separate pure libraries (compile-time inlined or delegatecall-able) so a
-  module author does not re-derive the `TXPARAM`/`FRAMEPARAM` constants.
+**User-mutable, not owner-mutable.** The slot is written only by an
+account-authorized action: in frames mode, a SENDER frame through `execute`
+(which itself must have been approved by the current validator); in 4337
+mode, a UserOperation validated by the EntryPoint. There is no owner and no
+admin setter — the switch is an operation the account signs like any other.
+The current backend can require a fresh validation for the switch (no
+"switch on behalf of"), and a switch emitted as an event lets indexers
+re-derive the account's behaviour.
 
-Why delegatecall **shared** rather than each account vendoring the logic:
-one audited copy of the approve/mask/route logic; an account can be as small
-as a diamond proxy that delegatecalls the library; a new account kind (Safe,
-sphinc `Wallet`, a 7702 delegate, the default-code account) only adds an
-adapter, not a fork of the flow. It also matches the "compartments" rule in
-`~/AGENTS.md`: the library is a single breakaway unit with a spec and test
-vectors, not a copy in each account.
+The implementation address is chosen at `initialize` (permissionless,
+validated by the initial signature) and recorded in an ERC-1967-style slot.
+A registry (WotsCRegistry-style, §1.5) publishes the canonical backend
+addresses so a user can point at an audited one; it is a pointer, never a
+gate.
 
-### 1.3 Cross-account reuse, in the existing stack
+### 1.2 The modular component set (shared across all accounts)
 
-| account today | frame role |
-|---|---|
-| `eth/utils/wots/…/WotsCAccount` (ERC-4337 + 1271, rotating key) | implements `IERC8286FrameAccount`; `WotsCFrameValidator` is its type-11 validator; the key rotation becomes a PROOF frame (claim = the validator) + a SENDER frame that commits the next key, instead of storage write in a VERIFY frame |
-| `eth/sphinc-wallet/…/Wallet` (OZ Account + ERC-7821 + SLH-DSA) | same adapter; `SphincsFrameValidator` (SLH-DSA verify) |
-| a keyed default-code account (`0xef0101 ‖ 0x8141`) | already a protocol-native account; the shared library's `verify` is what a code-bearing delegate replaces |
-| ERC-7702 designee | its code is the account; the same library delegatecall |
+Each component is its own small unit with a spec, an interface, and vectors —
+a compartment in the `~/AGENTS.md` sense. An account composes them; a
+different account kind only supplies an adapter.
 
-The address of the shared library is a single immutable constant per chain
-(read from a registry, or baked into each account's `initialize`).
+| component | what it is | shared as | consumed by |
+|---|---|---|---|
+| **validation backend** | `FramesBackend` / `Erc4337Backend` (§1.1) | delegatecall slot | every account |
+| **module system** | ERC-7579 install/uninstall/isModuleInstalled, module types 1 (validator), 2 (executor), 4 (hook), 6 (fallback), **11 (frame validator)** | `ModuleManager` library (delegatecall) | every account |
+| **validators** | one per scheme: WotsC (rotating), Ecdsa (protocol verifier), Erc1271, Multisig, Passkey (P256), Sphincs (SLH-DSA) | type 1 + type 11 modules | frames + 4337 backends |
+| **execution** | ERC-7579 `execute`/`executeFromExecutor`, execution modes, ERC-7821 | `ExecutionLib` (delegatecall) + account selectors | contract-dispatched accounts |
+| **ERC-7710 delegation** | account side: grant/register/revoke a bounded delegation (today `sphinc-wallet/…/NativeDelegation`: capped native transfers, expiry, epoch revocation); manager side: redeem | `DelegationLib` (delegatecall) + a `DelegationRegistry`/manager | every account |
+| **hooks** | ERC-7579 type 4 pre/post execution hooks | `HookManager` (permissioned delegatecall targets) | execution route |
+| **payment** | who pays: `APPROVE_PAYMENT` / paymaster / sponsor | payment module + validator decision | frames + 4337 |
+| **nonce / replay** | ERC-7201 nonce manager (4337 keyed nonces; frames `nonce_keys` via EIP-8250) | `NonceLib` (delegatecall) | both backends |
+| **opcode seam** | `IFrameOps`: one address field per op family (`approve`, `txparam`, `frameparam`, `framedataload`); intrinsic = the Yul-compiled `0xaa`/`0xb0–0xb4`; mock = storage-backed test target | address slot on the backend (set at deploy; mutable in tests) | `FramesBackend`, validators |
+| **introspection wrappers** | typed readers over `TXPARAM`/`FRAMEPARAM`/`FRAMEDATALOAD`/`HASCLAIM` | pure library | validators, backends |
 
-### 1.4 What "across the link" means for this
+Why modularize the rest as well: today each account re-implements pieces of
+this (sphinc's `NativeDelegation` is an ERC-7710 manager glued into one
+wallet, WotsCAccount has its own `execute`, both have their own signature
+check). Pulling them into shared, spec'd components means a new account is a
+thin shell + a backend choice + installed modules. The delegation component
+is the clearest win: a bounded-grant manager/account pair that works for
+every account kind, with the ERC-7710 surface (`redeemDelegations`) already
+specified in `PLAN-wallet-delegation.md`.
 
-The link has two meanings in this codebase; the plan covers both:
+### 1.3 The pluggable validator seam
+
+ERC-8286's type **11** (`validateFrame(bytes) → uint8 approvalMode`) is the
+frames plug; ERC-7579's type **1** (`validateUserOp`) is the 4337 plug. One
+module implements both interfaces and serves both backends, so switching
+backends does not re-install validators.
+
+- A **validator** returns an approval mode; it never approves itself.
+- The **account** (via the backend) is the only caller of `APPROVE`.
+- Protocol-dispatched (`0x00`) accounts keep only a validator and no
+  `execute`; contract-dispatched (`0x01`) accounts reuse `execute`.
+
+### 1.4 Cross-account reuse, in the existing stack
+
+| account today | backend today | frame role |
+|---|---|---|
+| `eth/utils/wots/…/WotsCAccount` (ERC-4337 + 1271, rotating key) | `Erc4337Backend` | switches to `FramesBackend`; the same `WotsCFrameValidator` is its type-11 module; rotation becomes a SENDER frame committing the next key (VERIFY is static) |
+| `eth/sphinc-wallet/…/Wallet` (OZ Account + ERC-7821 + SLH-DSA) | `Erc4337Backend` + ERC-7821 | same adapter; `SphincsFrameValidator` (SLH-DSA); its `NativeDelegation` becomes the shared `DelegationLib` + manager |
+| a keyed default-code account (`0xef0101 ‖ 0x8141`) | protocol default code | no backend slot (no code); the shared library's flow is what a code-bearing delegate replaces |
+| ERC-7702 designee | its code is the account | the same shell; the delegation indicator points at the account implementation, the backend slot lives in the account's own storage |
+
+### 1.5 What "across the link" means for this
 
 1. **The dependency-cycle link** (`WotsCLinkable`, `eth/utils/wots`): a
-   contract's counterpart is fixed by a one-time signature at construction.
-   The shared frame library is published the same way — one canonical
-   deployment, its address recorded by a `WotsCRegistry`-style pinned
-   `(id → address)` entry signed once, so every account on every chain can
-   bind to the same audited library without trusting a mutable registry.
-   A dependency cycle of account→module→library adds one `WotsCLinkable` edge
-   per hop.
-2. **The floret link** (`floret` host transport): the wallet-side module that
-   builds frame transactions (signer → frames) is a floret module, alongside
-   the existing `userop`/`safe`/`erc8009` `txtx` routes — a new
-   `txtx` route kind `frames`.
+   canonical deployment whose address is pinned once by a one-time signature
+   in a `WotsCRegistry` entry, so every account on every chain binds the same
+   audited backend/component addresses without trusting a mutable registry.
+   A cycle of account→backend→module adds one edge per hop.
+2. **The floret link** (`floret` host transport): the wallet-side builder
+   that turns a request into either a UserOperation or a frame transaction is
+   a floret module, alongside the existing `userop`/`safe`/`erc8009` `txtx`
+   routes — a new `txtx` route kind `frames`, selected by the account's
+   current backend.
 
-### 1.5 Where the frame code goes
+### 1.6 Where the account code goes
 
-New package `eth/utils/frames/` (sibling of `wots/`, same `eth-utils` repo,
-same plain+proxy permissionless factory pattern):
+New package `eth/utils/account/` (sibling of `wots/`, same `eth-utils` repo,
+same plain+proxy permissionless factory pattern; `frames/` becomes a
+subfolder for the frames-specific backend and ops):
 
 ```text
-eth/utils/frames/
-  spec/SPEC-frames.md          normative: the module contract, the shared
-                               library ABI, the opcode wrappers, test vectors
-  src/FrameIntrospection.sol   TXPARAM/FRAMEPARAM/FRAMEDATALOAD wrappers (Yul)
-  src/FrameApprove.sol         the APPROVE emitter (Yul)
-  src/FrameModes.sol           SENDER-frame execution-mode table + checks
-  src/FrameAccountLib.sol      the delegatecall target (approve/mask/route)
-  src/IFrameAccount.sol        IERC8286FrameAccount + IFrameValidator
-  src/FrameValidatorBase.sol   IERC7579Module + type 11 base
-  src/validators/              WotsC, Ecdsa (protocol verifier), Erc1271,
-                               Multisig, Passkey (P256)
-  src/FrameAccount.sol         the reference account (plain + proxy forms)
-  yul/                         the verbatim-bearing stubs, compiled by Yul
-  test/                        forge tests (write-through fakes on stock revm;
-                               real opcodes under the FrameTx-toolkit)
-  vectors/                     shared vectors: mode table, mask/route cases
+eth/utils/account/
+  spec/SPEC-account.md            normative: the shell, the backend slot,
+                                  the component interfaces, vectors
+  src/Account.sol                 the thin shell (plain + proxy forms)
+  src/backends/FramesBackend.sol  ERC-8286 flow (delegatecall target)
+  src/backends/Erc4337Backend.sol ERC-4337 flow  (delegatecall target)
+  src/components/ModuleManager.sol  ERC-7579 install/uninstall/types
+  src/components/ExecutionLib.sol   execute/executeFromExecutor, modes
+  src/components/HookManager.sol    type-4 pre/post hooks
+  src/components/DelegationLib.sol  ERC-7710 grant/revoke (account side)
+  src/components/NonceLib.sol       ERC-7201 nonce manager
+  src/delegation/DelegationManager.sol  the ERC-7710 redeem side
+  src/frame/FrameIntrospection.sol  TXPARAM/FRAMEPARAM wrappers (Yul)
+  src/frame/FrameApprove.sol        the APPROVE emitter (Yul)
+  src/frame/FrameModes.sol          the SENDER-frame mode table
+  src/frame/IFrameOps.sol           the opcode seam (+ MockFrameOps)
+  src/IAccount.sol                  the stable entrypoint selectors
+  src/validators/                   WotsC, Ecdsa, Erc1271, Multisig,
+                                    Passkey, Sphincs (type 1 + 11)
+  src/AccountFactory.sol            permissionless deploys
+  yul/                              verbatim-bearing stubs (compiled by Yul)
+  spec/SPEC-components.md           one section per component
+  test/                             tier-1 (stock forge) + tier-2 (toolkit)
+  vectors/                          shared vectors: mode table, mask/route
 ```
 
-### 1.6 Testing strategy (the hard part)
+### 1.7 Testing strategy (the hard part)
 
-Stock Foundry **cannot** execute `0xaa/0xb0–0xb9` (measured: an `0xaa` call
-halts and burns the gas). So the plan is two tiers:
+Stock Foundry **cannot** execute `0xaa/0xb0–0xb4` (measured: an `0xaa` call
+halts and burns the gas), and stock solc rejects `verbatim` in Solidity
+(pure Yul compiles it). So the plan runs everything on stock Foundry and
+keeps the patched EVM for the last mile:
 
-- **Tier 1 — stock foundry, always green**: put every opcode behind a thin
-  `IFrameOps` seam (a tiny `FrameOps` precompile-shaped contract). Tests
-  deploy a *mock* ops implementation (a contract that records `APPROVE` args,
-  returns programmable `TXPARAM`/`FRAMEPARAM` values from storage), and the
-  whole flow — mask, route check, mode table, validator selection, revert on
-  NONE — runs **unmodified** against the mock. This is where the logic is
-  proven; it needs no fork.
-- **Tier 2 — real opcodes**: a `frames` foundry profile / CI job against the
+- **Tier 1 — stock Foundry, always green.** Every feature is exercised
+  through `Erc4337Backend` (which is plain EVM) and through `FramesBackend`
+  against `IFrameOps` mocks (a storage-backed target that records `APPROVE`
+  args and returns programmable `TXPARAM`/`FRAMEPARAM` values). The entire
+  flow — mask, route check, mode table, validator selection, revert on
+  NONE, module lifecycle, delegation, hooks, execution — is proven
+  **unmodified** here. This is where the logic lives; it needs no fork.
+- **Tier 2 — real opcodes.** A `frames` foundry profile / CI job against the
   patched FrameTx-toolkit revm (`anvil --enable-frame-transactions`,
-  `setFrameTx` cheatcodes, `evm_version = "@future"`), executing real type-0x06
-  envelopes: PROOF frames (secp256k1 + WOTS+C via a contract verifier), a
-  VERIFY frame calling `verify`, the SENDER frames with and without approval,
-  an atomic batch, a skipped batch, a callback-path attempt. Pin the toolkit
-  commit in a `VERSIONS.md` like `attest` pins its verifier.
+  `setFrameTx` cheatcodes, `evm_version = "@future"`), switching the same
+  account's backend slot to the intrinsic `IFrameOps` (the Yul bytecode) and
+  executing real type-0x06 envelopes: PROOF frames (secp256k1 + WOTS+C via a
+  contract verifier), a VERIFY frame calling `verify`, SENDER frames with
+  and without approval, an atomic batch, a skipped batch, a
+  callback-path attempt. Pin the toolkit commit in a `VERSIONS.md` like
+  `attest` pins its verifier.
+- **Backend equivalence.** One vector set (approval mode, mask, route
+  decision, refusal) is run against both backends; the frames result must
+  equal the 4337 result for the same logical input. That is the guard that
+  a backend switch cannot silently change authorization.
 
-The Yul stubs are compiled separately (pure Yul accepts `verbatim`;
-Solidity does not) and embedded as `bytes` constants, so the Solidity build
-never depends on solc's verbatim support.
+The Yul stubs are compiled separately and embedded as `bytes` constants, so
+the Solidity build never depends on solc's verbatim support.
 
 ## 2. Milestones
 
 | id | milestone | deliverable | done when |
 |---|---|---|---|
-| F-0 | **normative spec** | `spec/SPEC-frames.md`: module interface, shared-library ABI, opcode wrapper semantics, the mode table, the mask/route/refuse rules, vectors | an implementer can reimplement the library from the spec alone (hydra-compartment property) |
-| F-1 | **opcode layer** | `FrameIntrospection.sol`, `FrameApprove.sol` compiled from Yul stubs, embedded as bytes; `IFrameOps` seam + mock | tier-1 tests exercising every wrapper against the mock; every wrapper's Yul source round-trips through `solc --strict-assembly` |
-| F-2 | **module interface** | `IFrameAccount`/`IFrameValidator` + `FrameValidatorBase` (ERC-7579 type 11) | a trivial "always approve-none" validator and a "always approve-payment" validator install and uninstall through ERC-7579 lifecycle on the reference account |
-| F-3 | **shared library** | `FrameAccountLib` delegatecall target: read frame index + allowed scope, STATICCALL the validator, mask, route+mode check, APPROVE | tier-1 tests: mask, unsupported mode → execution bit cleared, contract-route cross-target → cleared, NONE → revert; one delegatecall, one APPROVE |
-| F-4 | **reference account** | `FrameAccount` (plain + ERC-1967 proxy), ERC-8286 adapter, permissionless initialize | the full flow passes against the mock, and `supports*` answers per ERC-8286 |
-| F-5 | **validators** | WotsC (rotating, WotsCAccount's successor), Ecdsa (SECP256K1 protocol verifier claim), Erc1271, Multisig, Passkey | each has vectors and a tier-1 accept/refuse pair; WotsC validator proves a claim + pins the next key in a SENDER frame |
-| F-6 | **tier-2 real execution** | FrameTx-toolkit pinned; type-0x06 envelope builder (Yul-free, in JS); the real-opcode suite | a real type-0x06 tx: PROOF + VERIFY(verify) + SENDER accepted; wrong signature refused; VERIFY revert invalidates; DEFAULT-frame caller cannot approve |
-| F-7 | **link integration** | registry-pinned shared library address (WotsCRegistry), floret `txtx` route kind `frames`, floret module builder | end-to-end: floret builds a frame tx, the account validates it, the shared library is the same address on both sides of the link |
-| F-8 | **the account graph** | `WotsCAccount`, sphinc `Wallet`, a 7702 delegate, and the default-code keyed account all share one library | a single test matrix drives the same vector set against every account kind |
+| A-0 | **normative spec** | `spec/SPEC-account.md`: the shell + entrypoint selectors, the backend slot + switch rule, component interfaces, vectors; `spec/SPEC-components.md`: one section per component | an implementer can reimplement the shell + a backend from the spec alone (hydra-compartment property) |
+| A-1 | **thin shell + backend slot** | `Account.sol` (plain + proxy, permissionless initialize), the ERC-1967 backend slot, `IAccount.sol`, `AccountFactory` | an account with the slot set to a dummy backend delegatecalls every entrypoint into it; the slot is only writable through an authorized account action (one test per entrypoint) |
+| A-2 | **ERC-4337 backend** | `Erc4337Backend` (delegatecall target): `validateUserOp` through the validator set, `execute` through the execution lib, nonce/replay | stock Foundry: a real EntryPoint-shaped UserOp validates, executes and rejects a replay; the account's state (nonce, storage, funds) is the account's, not the backend's |
+| A-3 | **component libraries** | `ModuleManager` (ERC-7579 install/uninstall/types 1/2/4/6/11), `ExecutionLib` (execute/executeFromExecutor + modes), `HookManager`, `NonceLib`, `DelegationLib` (account side) | each library is exercised through the shell on stock Foundry; a component swap (install/uninstall) changes behaviour without touching the shell |
+| A-4 | **ERC-7710 delegation component** | `DelegationManager` (redeem side) + `DelegationLib` (grant/revoke), generalizing `sphinc-wallet/…/NativeDelegation` (cap, expiry, epoch revocation) | a grant registered through the shell is redeemed by a session account; over-cap, expired, wrong-caller and revoked grants revert; works against two different account kinds |
+| A-5 | **opcode seam + frames backend** | `IFrameOps` + `MockFrameOps` + the Yul `FrameIntrospection`/`FrameApprove`, `FrameModes`, `FramesBackend` (delegatecall target) | on stock Foundry with the mock: mask, unsupported mode → execution bit cleared, contract-route cross-target → cleared, `APPROVE_NONE` → revert, one `APPROVE` emitted; Yul stubs compile via pure Yul and round-trip |
+| A-6 | **validators** | WotsC (rotating), Ecdsa (protocol verifier claim), Erc1271, Multisig, Passkey (P256), Sphincs (SLH-DSA); each implements type 1 **and** type 11 | one module serves both backends: the same signature object validates a UserOp (4337) and a VERIFY frame (frames) on the same account |
+| A-7 | **backend switch** | switching the slot between `Erc4337Backend` and `FramesBackend` as an account-authorized action | a single account switches both ways in one test: state, modules, delegation and funds survive; a switch attempted by a non-account caller reverts; the event indexes it |
+| A-8 | **tier-2 real execution** | FrameTx-toolkit pinned (`VERSIONS.md`), type-0x06 envelope builder, real-opcode suite with `IFrameOps` = the Yul intrinsics | a real type-0x06 tx: PROOF + VERIFY(verify) + SENDER accepted; wrong signature refused; VERIFY revert invalidates; DEFAULT-frame caller cannot approve |
+| A-9 | **link integration** | registry-pinned backend/component addresses (`WotsCRegistry`), floret `txtx` route kind `frames` selected by the account's current backend | end-to-end: floret builds a frame tx, the account validates it, the same canonical backend addresses are used on both sides of the link |
 
-Order: F-0 → F-1 → F-2 → F-3 → F-4 → F-5 → F-6 → F-7 → F-8. F-0 and F-1
-are the only ones that must be perfect before code depends on them.
+Order: A-0 → A-1 → A-2 → A-3 → A-4 → A-5 → A-6 → A-7 → A-8 → A-9.
+A-0, A-1 and A-2 first — the shell and the 4337 backend are what make
+everything else testable on stock Foundry.
 
 ## 3. Risks and open questions
 
@@ -331,32 +383,52 @@ are the only ones that must be perfect before code depends on them.
   signature hash went 32→40-byte SHAKE256, `ELIDED_FLAG` and `SIGDATACOPY`
   are new, `DEFAULT_ACCOUNT`/verifier addresses are provisional devnet
   assignments. Every constant the package hardcodes must be cited to a pinned
-  EIP revision in the spec, and a drift check (like `attest`'s vectors) should
-  fail the build when the upstream changes.
-- **Mempool vs. validity.** The public-mempool rules (only protocol verifiers,
-  only `0x3` VERIFY, `MAX_VERIFY_GAS = 100,000`) mean a contract-verifier
-  account (WOTS+C, SLH-DSA, ERC-1271) may not be publicly relayable as-is
-  after the Dec-2026 cut. Design so that the module is valid per the
-  consensus rules first, and treat "public pool admission" as a separate,
-  policy-driven toggle; do not assume a bundler is the only off-ramp.
+  EIP revision in the spec, and a drift check (like `attest`'s vectors)
+  should fail the build when the upstream changes. The mutable backend slot
+  is the answer to the churn: a new `FramesBackend` is a new address, not a
+  migrate.
+- **A user-mutable backend is also a user-mutable attack surface.** The slot
+  must be writable only through an account-authorized operation (validated
+  by the *current* backend), never by a directly callable setter, and never
+  by `msg.sender == ENTRY_POINT` alone. Both backends must reject a switch
+  they did not validate. A slot write is one storage write — cheap and
+  auditable — but it must be a first-class authenticated operation, not an
+  admin function.
+- **Backend equivalence is the correctness argument.** Frames and 4337
+  authorize through different mechanisms (APPROVE scope vs validationData).
+  The shared vector set (§1.7) is what keeps the two answers identical; any
+  feature added to one backend must add a vector for the other.
+- **Mempool vs. validity.** The public-mempool rules (only protocol
+  verifiers, only `0x3` VERIFY, `MAX_VERIFY_GAS = 100,000`) mean a
+  contract-verifier account (WOTS+C, SLH-DSA, ERC-1271) may not be publicly
+  relayable as-is after the Dec-2026 cut. Design so the module is valid per
+  the consensus rules first, and treat "public pool admission" as a separate,
+  policy-driven toggle.
 - **VERIFY frames are static.** The rotating-key WOTS+C flow cannot rotate
-  inside VERIFY; it must rotate in a SENDER frame (or the claim mechanism),
-  which changes the WotsCAccount model. F-5 pins this down.
-- **`msg.sender == ENTRY_POINT` is not auth** (§0.4). The library must never
-  treat it as authorization; the account must check its VERIFY frame via
-  `FRAMEPARAM` first, and `execute` must not be callable by caller identity
+  inside VERIFY; it must rotate in a SENDER frame (or the claim mechanism).
+  A-6 pins this down.
+- **`msg.sender == ENTRY_POINT` is not auth** (§0.4). Neither backend may
+  treat it as authorization; the frames backend must check the VERIFY frame
+  via `FRAMEPARAM`, and `execute` must not be callable by caller identity
   alone.
 - **Toolkit dependency.** Tier 2 needs a patched revm/Foundry/solc that is
-  not upstream. Until solc emits the opcodes, the package ships Yul-compiled
-  bytes; that is acceptable for a compartment, but it means the Solidity test
-  build and the real-opcode test build are different toolchains.
+  not upstream. Until solc emits the opcodes the package ships Yul-compiled
+  bytes; the Solidity test build and the real-opcode test build are different
+  toolchains. Tier 1 is the contract — if tier 2 is unavailable, the account
+  still ships and tests through the 4337 backend.
+- **Component boundaries.** Each shared component (module manager,
+  execution, delegation, hooks, payment, nonce) is its own kind of artifact
+  with its own storage namespace (ERC-7201) so a component can be added or
+  replaced without colliding with another's slots. That namespace rule is
+  part of the spec, not a convention.
 - **Who pays.** `APPROVE_PAYMENT` sets `payer`; sponsorship is a VERIFY-frame
-  decision. Keep the payment policy a separate module (a paymaster-style
-  validator) rather than baking it into the account.
-- **Open:** should the shared library be an ERC-1967 implementation (upgrade
-  by proxy) or an immutable deployment with a registry pointer? The plan
-  leans **immutable + registry pointer** (matches `WotsCRegistry`), with the
-  account's own proxy controlling its own adapter.
+  decision. Keep the payment policy a separate module rather than baking it
+  into the account.
+- **Open:** should the backend slot point at immutable deployments named by
+  a registry, or at an upgradeable implementation owned by the account? The
+  plan leans **immutable addresses named by `WotsCRegistry`**, with the
+  account's own proxy controlling only its own storage — the registry is a
+  pointer, never a gate; a user is free to point at any address.
 
 ## 4. Non-goals
 
