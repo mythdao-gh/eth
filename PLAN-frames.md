@@ -1,6 +1,11 @@
 # PLAN: frames (EIP-8141) as a pluggable module for all smart accounts
 
-Status: **plan** · 2026-12-26 · research done, nothing built yet
+Status: **tier 1 implemented** · 2026-12-26 — package at `eth/utils/account`
+(`A-0` spec, `A-1` shell+slot, `A-2` 4337 backend, `A-3` components, `A-4`
+ERC-7710 delegation, `A-5` frames backend on the `IFrameOps` mock, `A-6`
+validators, `A-7` backend switch; 34 forge tests on stock Foundry). Tier 2
+(real `0xaa`/`0xb0` opcodes) needs a frame-tx-capable EVM; the Yul intrinsics
+template is at `eth/utils/account/yul/FrameOps.yul`.
 
 Research question: make EIP-8141 frame transactions a **pluggable module** for
 every smart account in the stack, and **share the common components as
