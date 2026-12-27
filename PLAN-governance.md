@@ -260,6 +260,7 @@ utils/governance/
   src/BeaconProxy.sol           IBeacon-resolving proxy; ERC-1967 beacon slot + immutable beacon; ctor(beacon, initData)
   src/BeaconRegistry.sol        optional per-project registry: name => beacon (read-only log for dApps)
   src/IGovernanceAuthority.sol  isAuthorized(core, caller, selector, data) + feeRecipient (the sc IAuthorityModule shape)
+  src/IGovernanceOwner.sol      owner-shaped: `execute(address to, bytes calldata data)` (a FutarchyDecision is one with no adapter) — plus `isAuthorized` for the core's authority seam
   src/OwnedAuthority.sol        multi-tenant: one owner per core (claim keyed by msg.sender), adapts an Owner
   src/GovernanceExecutor.sol    the futarchy executor: proposals, call batches, execute(proposalId) after a pass
   src/Committee.sol             the weighted signer set (§3)
@@ -369,12 +370,12 @@ Each row is a PR in that repo; the shared package lands first (§8, G-1).
 | `eth/utils/guard` | `CompartmentGuard` | ctor `admin` | core + `OwnedBeacon`; `admin` → authority (`repair`/`registerModule`) |
 | `eth-utils` deploy | `Batcher` | plain | **exempt** (utility) |
 | steel-restole | `BatchHard`, `BatchHardFactory`, verifiers, `LightClientAnchor` | UUPS + inline proxy + immutable factory | `BatchHard` core + `OwnedBeacon` (owner = executor/committee); factory `create` deploys `BeaconProxy`; **5 per-instance immutables → initialize storage** (imageId/receipts, policy/callProof, optimismPortal); verifier cores + `PermissionlessBeacon`; **exempt**: `Steel.sol` libraries, `BatchHardFactory` (stateless deployer constant — like the `Batcher`), abstract `OpSteel` (no instance of its own), `CallProofDirect` optional (no state/config, but has an address identity so a permissionless beacon is consistent) |
-| prawna | `PrawnaGateway`, `BlobGate`, verifiers | hand-rolled UUPS + owner; `owner` on BlobGate | **address must be preserved** (CREATE2 pieces, BlobGit domain, loader `version`): upgrade the UUPS logic to a `BeaconResolver` shim that reads a beacon from a new slot and delegatecalls its core, then `OwnedBeacon`; new deployments use `BeaconProxy`; `BlobGate` core + `OwnedBeacon`; verifiers → `PermissionlessBeacon` |
+| prawna | `PrawnaGateway`, `BlobGate`, `BlobGit`, `BlobGitVerifier` | hand-rolled UUPS + owner; `owner` on `BlobGate`; no owner on BlobGit | **gateway address must be preserved** (CREATE2 pieces, BlobGit domain, loader `version`). The shim must be **a new implementation installed in the existing `IMPLEMENTATION_SLOT` via the current UUPS `upgradeTo`** (not new proxy bytecode): the old logic gates the transition, then the beacon owns upgrades and the old slot is cleared (never two upgrade authorities); the core must **bump `version` on beacon upgrade** (the loader's mid-session detection). `BlobGate` core + `OwnedBeacon` (**new address — it is a plain contract with no slot; a re-point of `GroupRegistry.gateOf` + corelay, not a preserved address**); `BlobGit` → **`PermissionlessBeacon` or plain, never `OwnedBeacon`** (its per-repo owner is an auth domain; a beacon owner could swap who may push); `BlobGitVerifier` → **plain** (stateless, per-chain immutables: a beacon just moves them to storage for nothing); ChunkLib pieces stay plain data |
 | corelay | `StreamRegistry`, `PaymentGate` | no owner / immutable `_owner` | `StreamRegistry` → `BeaconProxy` + `PermissionlessBeacon`; `PaymentGate` core + `OwnedBeacon`; **bind the implementation/version** in gate cache keys and proof inputs; `policyEpoch` bumps on upgrade |
 | mpmq | verifiers, accounts/signers | plain, all immutables | **permissionless beacons only** around verifiers (a permissioned beacon over a verifier is a signature backdoor); accounts/signers stay plain or permissionless-beacon; `MayoPrivateSigner`/`MayoNaysayer` excluded; no governance code |
 | mythos | `MythosCore`, `MythosDecider`, peripherals | `admin` + immutables; `code[]` carriers | cores + `OwnedBeacon`; immutables → initialize; `admin` → authority (an `admin`-shaped gate or `isAuthorized`); **exempt**: `MythosInterp`, `MythosGas`, the `extcodecopy` carriers **and their delegatecall impls**, and the admin-registered handlers (`EvmHandler`/`WarpHandler`/`ZkHandler` — migration = `setHandler`, not a beacon); verifier → permissionless beacon only |
 | gkgoat-worker | `CreativeGate`, `ModelManager`, `ModelWallet` | UUPS + `AccessControl` `owners[]`; custom CREATE2 | cores (roles stay for config) + `OwnedBeacon` (upgrade authority moves to the beacon); `ModelWallet` beacon-aware `predictWallet` + versioned salt (pre-funded counterfactuals keep their address); browser artifacts resolve `beacon.implementation()` |
-| blobvernance | `DataRegistry`, `AttestationHub`, `LeanProofRegistry` | ctor owner / dead owner | cores + `OwnedBeacon`; drop or purpose the dead owner; `publish` stays directly callable (blob tx sender) |
+| blobvernance | `DataRegistry`, `AttestationHub`, `LeanProofRegistry` | ctor owner / dead owner; **no `transferOwnership` anywhere** | cores + `OwnedBeacon` (the bootstrap authority is an initialize param — the lack of a handoff function is moot once `owner` is gone); `publish` **must stay directly callable** (reads `blobhash(i)` from the publishing tx — a relayer/committee envelope would read 0); `setScheme` is a live semantic upgrade over all records of that scheme (freeze `isBlobAnchored` into the record at publish if wanted); drop the dead `LeanProofRegistry.owner`; **exempt**: `KzgBlobScheme`/`MerkleCommitment`/`BlobLib` (stateless), `FutarchyFactory` (plain ctor factory) |
 | utils/account, utils/wots | shells, kernels, factories | permissionless, per-user | **out of scope for governance** (the user's choice, not governance) |
 
 ---
@@ -433,6 +434,26 @@ idle 27h). Summary of each reply and what it changes in the plan:
   address; a fresh deployment is a new content world. Wants the shared beacon,
   a governance-owner adapter with the `onlyOwner` call shape, AuthCore instead
   of its own `SigCheck`.
+  Follow-up reply (same day): corrections — `BlobGit` is **permissionless-beacon
+  or plain, never `OwnedBeacon`** (a beacon owner could swap the contract that
+  decides who pushes to a repo — the mpmq backdoor); `BlobGitVerifier` is
+  stateless with **per-chain immutable** config (plain preferred; a beacon would
+  move them to storage for nothing); ChunkLib pieces are data carriers, stay
+  plain. **The shim hazard**: the gateway's `PrawnaProxy` runtime is a fixed
+  ERC-1967 stub, so a `BeaconResolver` cannot be new proxy bytecode — it must be
+  a new implementation installed in `IMPLEMENTATION_SLOT` through the existing
+  UUPS `upgradeTo`; the old logic gates the transition, then the beacon owns
+  upgrades and the old slot is cleared (never two authorities), and the core
+  must keep bumping `version` on a beacon upgrade or the loader's staleness
+  detection silently dies. **Load-bearing**: the gateway address (CREATE2
+  pieces, anchors, `pieceAddressOf`), `BlobGit`'s EIP-712 domain (new address =
+  new repo world), **`BlobGate`** (messaging `GroupRegistry.gateOf`, corelay's
+  adapter, frozen cross-repo selectors) — and `BlobGate` is plain with no proxy
+  slot, so its address **cannot be preserved**: a fresh deployment + re-point.
+  prawna has **no OZ dependency by design** — adopting the shared package is a
+  deliberate first import. Open question back: live re-point vs fresh deployment
+  for `BlobGate` ⇒ the plan answers **fresh deployment + re-point** (§9, new
+  deployment decision), since no shim is possible.
 - **corelay (t-b371)**: `StreamRegistry` no owner; `PaymentGate` immutable
   `_owner` (only `setPrice`/`bumpEpoch`). **Gate address is in the signed
   Ed25519 binding + gate caches**, and decisions are data that proofs re-derive
@@ -480,6 +501,20 @@ idle 27h). Summary of each reply and what it changes in the plan:
   stays directly callable; no conflict with the futarchic-owner direction
   (§3.6 already says a decision can be a governor). Wants the shared beacon +
   `IGovernanceOwner`-shaped owner + AuthCore signer side.
+  Follow-up reply (same day): **exempt** `KzgBlobScheme`, `MerkleCommitment`,
+  `BlobLib` (stateless) and `FutarchyFactory` (plain ctor factory); no EIP-712
+  domain anywhere in their contracts; `LeanProofRegistry` has ctor args and
+  **no setters** (hub/dataRegistry immutable in practice → initialize params);
+  `AttestationHub` has `setVerifier` but **no `transferOwnership`** — in fact
+  **none of `DataRegistry`/`AttestationHub`/`LeanProofRegistry` has a
+  transferOwnership**, so "hand it to a futarchic owner" is a code change today
+  (moot once the core drops `owner` and the bootstrap authority is an initialize
+  param); `DataRegistry.setScheme` is a **live semantic upgrade over existing
+  `schemeId` records** (a hostile scheme can flip `isBlobAnchored()`; freeze
+  the flag into the record at publish if wanted); `LeanProofRegistry.owner` is
+  dead (will be dropped); and the request: the owner interface takes
+  `execute(address to, bytes calldata data)` so a `FutarchyDecision` is an
+  owner with no adapter.
 
 Carried into the design: the shared `OwnedBeacon` owner interface
 (`IGovernanceExecutor`-shaped `execute`), `AuthCore`-based envelopes everywhere
@@ -569,6 +604,14 @@ overlap once G-5 lands; G-8 starts with the terminals that replied).
   compile.
 - **The futarchy branch is unmerged** (t-02d3): plan against `myth/main` and
   land the futarchy PR first or alongside G-4; do not assume it is the base.
+- **An address that cannot be preserved is a new deployment.** `BlobGate`
+  (prawna) is plain — no proxy slot — so a beacon form is a fresh address and a
+  re-point of `GroupRegistry.gateOf` + corelay consumers (a per-repo migration,
+  not an upgrade). Same class: every contract whose first proxy form is new.
+- **No handoff function today.** `DataRegistry`, `AttestationHub`,
+  `LeanProofRegistry`, `MythosCore`, `PaymentGate` have no `transferOwnership`;
+  once the core drops `owner` the bootstrap authority is an initialize param, so
+  the handoff is a deploy-config value, not a code path.
 - **OQ-1**: should the executor's proposal batch be the *only* way to call a
   governance owner, or may a committee call directly (both are authorities via
   §3/§4)?
