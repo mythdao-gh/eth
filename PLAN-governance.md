@@ -329,6 +329,23 @@ permissionless beacon, kept for migration convenience).
   no owner today; they become beacon proxies over a permissionless beacon when
   their address identity matters (their address is in signed bindings and
   caches), which it does.
+- **`extcodecopy` data carriers and their `delegatecall` impls** (mythos
+  `LiquidityCodeCarrier` / `LiquidityBranchCarrier` / `LiquidityImplB0/B1`):
+  the engine reads the carrier's runtime as a 24-byte entry table and
+  `delegatecall`s the impls; a `BeaconProxy` runtime is not a table and a proxy
+  forwards a regular call (not the delegatecall storage context). A
+  **documented exemption** in the shared package's SPEC (written, so nobody
+  wraps them later).
+- **Pure stateless contracts** (`MythosInterp`): a beacon around a pure function
+  buys nothing and adds an impl-swap surface.
+- **Admin-registered handler sets** (mythos `EvmHandler` / `WarpHandler` /
+  `ZkHandler`): the existing upgrade path is `MythosCore.setHandler(new, true)`
+  (admin-gated) — handlers stay plain, no second owner to keep in sync. A
+  handler's authorization-critical dependency (the zk verifier) is a permissionless
+  beacon if it moves at all.
+- **Plain tokens with nothing to govern** (mythos `MythGas`): no admin, no
+  upgrade surface — a beacon would add an owner who could rewrite balance logic
+  with zero governance benefit.
 
 ---
 
@@ -355,7 +372,7 @@ Each row is a PR in that repo; the shared package lands first (§8, G-1).
 | prawna | `PrawnaGateway`, `BlobGate`, verifiers | hand-rolled UUPS + owner; `owner` on BlobGate | **address must be preserved** (CREATE2 pieces, BlobGit domain, loader `version`): upgrade the UUPS logic to a `BeaconResolver` shim that reads a beacon from a new slot and delegatecalls its core, then `OwnedBeacon`; new deployments use `BeaconProxy`; `BlobGate` core + `OwnedBeacon`; verifiers → `PermissionlessBeacon` |
 | corelay | `StreamRegistry`, `PaymentGate` | no owner / immutable `_owner` | `StreamRegistry` → `BeaconProxy` + `PermissionlessBeacon`; `PaymentGate` core + `OwnedBeacon`; **bind the implementation/version** in gate cache keys and proof inputs; `policyEpoch` bumps on upgrade |
 | mpmq | verifiers, accounts/signers | plain, all immutables | **permissionless beacons only** around verifiers (a permissioned beacon over a verifier is a signature backdoor); accounts/signers stay plain or permissionless-beacon; `MayoPrivateSigner`/`MayoNaysayer` excluded; no governance code |
-| mythos | `MythosCore`, `MythosDecider`, peripherals | `admin` + immutables; `code[]` carriers | cores + `OwnedBeacon`; immutables → initialize; `admin` → authority; `code[]` carriers stay plain data contracts (beacon proxies cannot be `extcodecopy`'d for the selector table) |
+| mythos | `MythosCore`, `MythosDecider`, peripherals | `admin` + immutables; `code[]` carriers | cores + `OwnedBeacon`; immutables → initialize; `admin` → authority (an `admin`-shaped gate or `isAuthorized`); **exempt**: `MythosInterp`, `MythosGas`, the `extcodecopy` carriers **and their delegatecall impls**, and the admin-registered handlers (`EvmHandler`/`WarpHandler`/`ZkHandler` — migration = `setHandler`, not a beacon); verifier → permissionless beacon only |
 | gkgoat-worker | `CreativeGate`, `ModelManager`, `ModelWallet` | UUPS + `AccessControl` `owners[]`; custom CREATE2 | cores (roles stay for config) + `OwnedBeacon` (upgrade authority moves to the beacon); `ModelWallet` beacon-aware `predictWallet` + versioned salt (pre-funded counterfactuals keep their address); browser artifacts resolve `beacon.implementation()` |
 | blobvernance | `DataRegistry`, `AttestationHub`, `LeanProofRegistry` | ctor owner / dead owner | cores + `OwnedBeacon`; drop or purpose the dead owner; `publish` stays directly callable (blob tx sender) |
 | utils/account, utils/wots | shells, kernels, factories | permissionless, per-user | **out of scope for governance** (the user's choice, not governance) |
@@ -425,7 +442,16 @@ idle 27h). Summary of each reply and what it changes in the plan:
   **cannot be beacon proxies**; `MythosLibrary` hashes `address(this)`
   (fine under a proxy); no governance code. ⇒ cores + `OwnedBeacon`, immutables
   → storage, admin → authority, carriers stay plain; storage-layout freeze +
-  layout test.
+  layout test. Follow-up reply (same day) adds the exemptions (§4.4):
+  `MythosInterp` (pure), `MythosGas` (plain token, nothing to govern), the
+  carriers **plus their delegatecall impls** (`LiquidityImplB0/B1` — a proxy
+  forwards a regular call, not the delegatecall storage context), and the
+  admin-registered handlers (migration = `setHandler`, no second owner); and
+  the load-bearing addresses: peripheral (`_hash` includes `address(this)`,
+  root-tree leaves keyed `(target, rootId)`, `visited` keyed `(contract,
+  token)`), core (`MythosLibrary.MYTHOS` immutable in peripherals), `interp`
+  and `Decider.core` pointers. Asks: an authority wrapper usable as the
+  single-address `admin` gate AND a documented exemption for code carriers.
 - **gkgoat-worker (t-1da0)**: `CreativeGate` + `ModelManager` UUPS with
   `AccessControl` `owners[]`; **`ModelWallet` custom CREATE2 hashes
   `creationCode ++ abi.encode(manager)`** ⇒ beacon-aware `predictWallet` +
@@ -489,8 +515,10 @@ overlap once G-5 lands; G-8 starts with the terminals that replied).
   prawna gateway) or requires an explicit new-deployment decision.
 - **`code[]` carriers cannot be proxies** (mythos): the engine reads the
   carrier's runtime with `extcodecopy` (address20‖selector4); a `BeaconProxy`
-  runtime is not a selector table. Carriers stay plain data contracts; the
-  contract that `delegatecall`s them can be a proxy.
+  runtime is not a selector table, and a proxy forwards a regular CALL (not the
+  delegatecall storage context) so the impls stay plain too. The contract that
+  does the `delegatecall` can be a proxy; the carriers/impls are documented
+  exemptions in the package SPEC.
 - **Futarchy elects → who can call `setRoster`?** Only the executor after a
   passed decision. The futarchy needs a live decision mechanism for elections
   (two Events + T + `minPool`); a dead market means a frozen committee. OQ-2:
