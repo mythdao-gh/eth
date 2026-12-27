@@ -59,10 +59,21 @@ Consequences the system must honour:
 - `predeploy` on future forks is automatic: the factory is already there.
 
 The `deploy` package therefore wraps exactly this factory: **`0x4e59…956C`, 69-byte
-runtime, salt = `keccak256(abi.encode(project, contract, version))`** — never a raw
-token, always a hash, so a salt can't be guessed/consumed by a third party, and
-the *contract* (not the deployer) chooses the version. A **version bump** changes
-the salt and therefore the address; a redeploy of the same version is a no-op (code
+runtime** with two salt rules, matching the two contract classes the inventory found
+(§0.4):
+
+- **Chain-independent initcode** (constructor-free): `salt = H(project, contract,
+  version)` — one address on every chain.
+- **Per-chain args** (owner, verifier, hub, gas token): `salt = H(project, contract,
+  version, chainId)` — a *reproducible* address per chain, recorded in the state
+  file. This is the honest promise: not "same address everywhere", but "the address
+  is a function of the release and the chain".
+
+`version` is a **content hash** of the built initcode (metadata included), so a
+rebuild of different bytecode under the same version is a different release (new
+salt) — not a silent redeploy. `salt` is always a hash — never a raw token — so it
+cannot be guessed or consumed by a third party, and the *contract* (not the
+deployer) chooses the version. A redeploy of the same version is a no-op (code
 already there) or a hard error if the existing code differs.
 
 ### 0.2 The pi-link "link"
@@ -96,6 +107,75 @@ deployment state file concurrently, and pi-link is the transport for
 | `eth/utils/contract-api/src/core/deploy.ts` | `CANONICAL_CREATE2_FACTORY = 0x4e59…` already (good), `deployCall`/`withCounterfactualDeploy` | reuse the address constant and the counterfactual math; the deploy *system* is the new repo |
 | `eth/utils/private-rail`, `eth/utils/contract-api/src/railgun/*`, `railgun-vendor/*`, sphinc-web's railgun asset, floret's private rail | **RAILGUN** | **removed** (§5) |
 
+### 0.4 Inventory — what the link owns (replies 2026-12-26)
+
+Six terminals replied to the coordination request (`link_send`), plus the firestorm
+repos this terminal can read directly. One table row per repo; "per-chain args" —
+constructor arguments that differ per chain (the thing that breaks a same-address
+CREATE2); "flow today" — what exists to migrate.
+
+| repo (owner) | contracts | perm. | per-chain args | flow today |
+|---|---|---|---|---|
+| `firestorm/eth/sc` (this terminal) | `Token` + Axelar adapter + `PrimedForwarder`; `ChainConfig` | perm. (owner handed off) | **none** (constructor-free; owner set post-deploy) | `deploy.sh` + `script/Deploy*.s.sol` via **CreateX** on 1/10/42161/8453 → migrate to EIP-7997; Relay top-up |
+| `firestorm/eth/markets` (this) | `Event`, `OutcomeToken`, `EventFactory` (proxy), `Resolver`, `ResolverStake` (proxy), `CreditsRegistry` (proxy), 2 beacons | perm. (owner) | `Resolver.Params` (same values) + `underlying` token | `script/Deploy.s.sol` with plain `new` (12 deploys), `launch.spec.json` |
+| `firestorm/eth/markets` — futarchy (blobvernance) | `FutarchyFactory` (ctor `EventFactory`), `FutarchyDecision` (per-decision, not a deploy) | perm. | `FutarchyFactory` takes the per-chain factory | no script |
+| `firestorm/eth/refuje` (this) | `Refuje` (impl) + `RefujeProxy` | perm. + owner | none (proxy ctor `(impl, owner)`) | `script/Deploy.s.sol`, optional CREATE2 salt |
+| `firestorm/eth/autolift` (this) | `Store` + `StoreProxy`, `FundingCore` (ctor(proxy)), `ApplyCore` | perm. + owner | `FundingCore(proxy)` | `Deploy.s.sol` + `Configure.s.sol`, plain `new` |
+| `firestorm/eth/fakeable` (this) | `FakeableERC20`, `FakeableFactory` (`BeaconProxy`) | perm. | none | no script (factory deploys its own) |
+| `firestorm/eth/sphinc-wallet` (this) | `Wallet` (impl), `WalletProvider` (beacon), `WalletProxy` | perm. (beacon owner) | none (`WalletProxy(provider, pubkey)` per user, not a deploy step) | `script/Deploy.s.sol`, CREATE2 beacon |
+| `firestorm/eth/utils/wots` (this) | `WotsC` lib, `WotsCAccount`, `WotsCLinkable`, `WotsCRegistry`, `WotsCProxy`, factories | **permissionless** (no owner) | none | no deploy script (tests only) |
+| `firestorm/eth/utils/account` (this) | `Account`, `AccountProxy`, `AccountFactory`, `FramesBackend`, `Erc4337Backend` | **permissionless** | none | no deploy script |
+| `firestorm/eth/utils/attest` (this, + blobvernance `lean-zk`) | `AttestationHub` (ctor `verifier`), `AttestationGate`, `ZirenCompactShrinkAttestationVerifier`, `LeanVmStage3AttestationVerifier`, `LeanProofRegistry` (ctor `hub, checkerProgramId, dataRegistry`) | perm. (owner) | **yes**: `AttestationHub` verifier address is per-chain; `LeanProofRegistry` hub + dataRegistry per-chain | no script |
+| `firestorm/eth/utils/auth`, `flow`, `guard` (this) | `AuthCore`/`AuthToken`, `FlowDeflator`/`SteelFlowExecutor`, `CompartmentGuard` | mixed | some (flow executor takes a verifier) | no script |
+| `firestorm/eth/utils/blobs` (blobvernance, `utils-blobs`) | `DataRegistry` (ctor `owner`; then `setScheme`/`setHub`), `KzgBlobScheme` (no ctor, needs Cancun), `MerkleCommitment` (no ctor) | perm. (owner) | none except owner | no script |
+| `firestorm/messaging` (this; corelay depends) | `GroupRegistry` | **permissionless** | none | no script |
+| `firestorm/mythos` (t-7e8e, no reply yet) | `Mythos`/`MythosCore` (ctor `gasRecipient, gasToken`), `MythosDecider` (ctor `core`) | perm. | **yes** (`gasToken` per chain) | no script |
+| `steel-restole` (t-0d1d) | `CallProofVerifier` (ctor `receipts, imageId`), `CallProofDirect` (no ctor), `BatchHard` (UUPS impl), `BatchHardFactory` (ctor `impl`), `BatchHardVerifiers` (`DirectVerifier(policy, callProof)`, `ZkVerifier(...)`) | perm. use, owner-at-init (owner 0 = permissionless) | **yes** (receipt adapter, imageId, policy, CallProof address) | no script; libs local (no submodules) |
+| `prawna` (t-596f) | `PrawnaGateway` (no ctor), `PrawnaProxy` (ctor `logic, initData`), `BlobGate` (no ctor), `BlobGit` (no ctor), `BlobGitVerifier` (ctor `steel, receipts, imageId`) | mostly perm.; owner-gated config | **`PrawnaProxy` initData carries owner**; `BlobGitVerifier` per-chain | no script; inline e2e on anvil; `fork-test.mjs` on Base fork |
+| `corelay` (t-b371) | `StreamRegistry` (no ctor), `PaymentGate` (owner = msg.sender), + depends on `GroupRegistry` | perm. + operator | none | `cast send --create` in smokes |
+| `mpmq` (t-64f0) | `MayoVerifier` (ctor `bool mayo5`), `MayoVerifierM7` (ctor `bool, bool, Prg`), `MayoChunkedVerifier` (ctor `bool, rows, lifetime, Prg`), `MayoAccount`/`Mayo4337Account`/`MayoSafeSigner` (ctor `verifier, keyHash, [entryPoint/safe]`) | perm. | per-chain constants (`verifier`), `Prg` enum | none (`vm.deployCode` in tests) |
+| `gkgoat-worker` (t-1da0) | `CreativeGate` (UUPS), `ModelManager` (UUPS), `ModelWallet` (ctor `manager`, custom CREATE2), `Shim` (ctor `pqPublicKey, operatorWallet`), `ShimSafeFactory` (ctor `shim, singleton, proxyFactory`), `DelegationManager` (ctor `shim`), `DelegatedX402Payer` (ctor 8 args) | perm. | **yes** (owners, operator, verifier, commitment, steelConfigId, assets; WETH/USDC) | forge scripts + codegen + browser-wallet deploy panel; chains 1/8453/84532/31337 |
+
+**What the inventory says about the design:**
+
+1. **Two classes of contract, and both are common.**
+   - *Construct-free* (sc, refuje, sphinc-wallet, wots, account, blob `KzgBlobScheme`,
+     prawna gateway/blobgate/blobgit, corelay StreamRegistry, steel `CallProofDirect`):
+     same initcode everywhere → one address on all chains → the EIP-7997 factory
+     does it directly.
+   - *Per-chain args* (attest hub/verifier, `LeanProofRegistry`, futures factory,
+     prawna proxy owner, steel `CallProofVerifier`/`BatchHardVerifiers`, gkgoat
+     all, mpmq verifiers, mythos gasToken): the address **will differ per chain**.
+     The plan's answer: **per-chain salt** (`keccak256(project, contract, version,
+     chainId)`), so the address is still *reproducible* per chain and recorded in the
+     state file — not a "same address everywhere" promise. CREATE3 is *not* needed
+     for this; it is only for the case where the *same* address must survive
+     *different* args, which is the `PrawnaProxy`-owner problem — solved better by
+     moving the owner into an `initialize` (a batcher call), not by CREATE3.
+2. **Most repos have no deploy script at all** (attest, blobs, wots, account,
+   steel-restole, mpmq, corelay, prawna, mythos, messaging). The system cannot
+   assume a forge script; it must accept a **declarative `deploy.config.json`**
+   (artifact + args per chain) and generate the txs — a script becomes optional
+   (only for post-deploy configuration calls, which the config can express as
+   `calls`).
+3. **Three flows that already exist and must be migrated** (not just replaced):
+   `sc` (CreateX → EIP-7997, and its 0x4e59 address math has no `keccak256(salt)`
+   guard and returns 20 bytes), `markets` (`script/Deploy.s.sol` with plain `new` +
+   `launch.spec.json`), and `gkgoat-worker` (custom CREATE2 for `ModelWallet` +
+   a browser deploy panel). `utils/launch` is superseded as a whole.
+4. **Chains actually in use**: 1, 8453, 42161, 11155111, 84532, 421614 **plus
+   Optimism 10** (`sc/deploy.sh` targets it) and **31337** local for rehearsal.
+   Add 10 to the chain table; keep 31337 as the local rehearsal chain.
+5. **Ownership is a first-class value, not a deployer detail**: nearly every
+   permissioned contract names an owner (a Safe, a floret account, a WOTS+C
+   account) that is *not* the deployer. That is the `initialize(owner)` + batcher
+   path — and the owner address itself is per-project config, so it must be a
+   `deploy.config.json` field, not an env var read by a script.
+6. **One more constraint**: several repos carry **libraries inline in forge**
+   (steel-restole: no submodules; prawna: internal libs `BlobKzg`, `ChunkLib`), so
+   the build step must link internal libraries into initcode before the address is
+   computed — the "build" milestone owns linking, not the deploy step.
+
 ## 1. Requirements (numbered, as in the other plans)
 
 - **R-1 Deploy like a build system** — a declared set of contracts and their
@@ -105,7 +185,8 @@ deployment state file concurrently, and pi-link is the transport for
   append-only JSON state per `(chain, project)`. No secrets in it (ever). Any signer
   with funds can resume at the first missing step.
 - **R-3 Deterministic deployment** — EIP-7997 factory `0x4e59…956C`; address
-  computed before sending and asserted after; same address on every chain.
+  computed before sending and asserted after; same address on every chain for
+  chain-independent initcode, a reproducible per-chain address otherwise.
 - **R-4 No Railgun** — remove every RAILGUN dependency and code path from the
   deploy tooling (they are not post-quantum). The system must not import
   `@railgun-community/*` or `@mythdao/private-rail`.
@@ -121,8 +202,11 @@ deployment state file concurrently, and pi-link is the transport for
   no-owner form with no extra call. It must also be able to *renounce* (set owner to
   the zero address / finalize) as an explicit step.
 - **R-7 Multi-chain** — chain registry: 1, 8453, 42161, 11155111, 84532, 421614
-  (the six verified). Each chain has a pinned RPC list, a gas strategy, and a
-  funding path. Same addresses across all six.
+  (the six verified for the factory; §0.1) plus **Optimism 10** (used by `sc`'s
+  `deploy.sh`) and **31337** as the local rehearsal chain. Each chain has a pinned
+  RPC list, a gas strategy, and a funding path. Chain-independent contracts get the
+  same address on all of them; per-chain-arg contracts get a reproducible per-chain
+  address (§2.3).
 - **R-8 Verification** — every deployed contract is verified (Etherscan V2 /
   Blockscout-compatible) as a build step, with constructor args and the exact
   compiler settings from the build artifact.
@@ -132,10 +216,11 @@ deployment state file concurrently, and pi-link is the transport for
 ### 2.1 The shape: build system, not script
 
 ```
-project:  deploy.config.json          (what to deploy, in order)
-            ├─ contracts: [ { name, artifact, args, initializer? } ]
-            ├─ salts:     versioned, derived (never hand-typed)
-            └─ chains:    [1, 8453, 42161, 11155111, 84532, 421614]
+project:  deploy.config.json          (declarative: works with no forge script)
+            ├─ contracts: [ { name, artifact, args (literal or per-chain), calls?, initializer? } ]
+            ├─ owner:     a Safe / floret account / WOTS+C account (not the deployer key)
+            ├─ salts:     versioned, derived (never hand-typed); per-chain when args differ
+            └─ chains:    [1, 8453, 42161, 11155111, 84532, 421614, 10, 31337]
 
 build:    build → artifacts { bytecode, abi, initcode, metadata, solc inputs }
 deploy:   for each chain, for each contract in dependency order:
@@ -257,7 +342,8 @@ browser can be resumed from a key (or the reverse).
 ### 2.5 Chains and funding (R-7, absorbing `launch`)
 
 - Chain table: chainId, name, RPC list (ordered fallback), explorer v2 endpoint,
-  default gas strategy, the factory address (same on all six — verified).
+  default gas strategy, the factory address (same on all six verified + Optimism —
+  check before adding a chain).
 - Funding is a **signer concern**, not a deploy concern (keeps `deploy` honest):
   the tool reports `blocked: funds` when the balance is below `cost + margin`;
   funding paths (bridge from a donor chain, swap an ERC-20 to native, anvil
@@ -330,13 +416,17 @@ by design here; privacy of *deployment* is out of scope now).
 | D-3 | **build** | `deploy build`: artifact → `initcode`, `salt`, `predicted`; content-hash `version`; a `deploy.config.json` shape | a project's contracts + addresses are computed offline from the config |
 | D-4 | **state** | append-only per-chain state file, atomic write (temp+rename), merge-by-intent, `check` vs chain, `status` view | two concurrent writers produce a valid merged file; a resume skips done intents and continues pending |
 | D-5 | **signers** | raw key (env/hidden prompt), floret web/extension signer (EIP-1193, activation-gated), browser/QR print | each produces the same signed tx for the same intent; a deploy started with one resumes with another |
-| D-6 | **chains + funding** | six-chain table, RPC fallback, `blocked: funds` reporting, funding ported from `launch`/`deploy.sh` | a deploy on Base Sepolia from zero balance reports `blocked: funds`; after a top-up (any wallet) the same state resumes and finishes |
+| D-6 | **chains + funding** | the chain table (1, 8453, 42161, 11155111, 84532, 421614, 10, 31337), RPC fallback, `blocked: funds` reporting, funding ported from `launch`/`deploy.sh` | a deploy on Base Sepolia from zero balance reports `blocked: funds`; after a top-up (any wallet) the same state resumes and finishes |
 | D-7 | **permissioned/permissionless** | owner/initialize/finalize steps; the no-owner form | a permissioned contract is initialized atomically and renounced by a separate intent; a permissionless one needs no init call |
 | D-8 | **verify** | Etherscan V2 + Blockscout verify with exact build inputs | all deployed contracts verify on the explorer |
 | D-9 | **railgun removal** | delete the paths of §2.7; CI grep gate; `eth-utils`, `floret`, `sphinc-wallet`, `sc` build + tests green | `grep -ri railgun` returns nothing in those repos |
 | D-10 | **pi-link coordination** | file-based intents (already) + a `deploy claim`/`status` message convention through pi-link; no dependency on pi-link itself | two agents split the six chains from one state file; a commit-merge of the two state files is clean |
+| D-11 | **adoption: the standard `deploy.config.json` + per-repo onboarding** | one config per repo from the §0.4 inventory; the repos with *no* script (attest, blobs, wots, account, steel-restole, mpmq, corelay, prawna, mythos, messaging) get a config, not a `script/Deploy.s.sol` | each inventoried repo builds → `predicted` addresses offline; no repo needs forge-script boilerplate to deploy |
+| D-12 | **migration: existing flows** | `sc` (CreateX → EIP-7997; re-derive addresses without the `keccak256(salt)` guard), `markets` (`Deploy.s.sol` plain `new` + `launch.spec.json` → intents), `gkgoat-worker` (`ModelWallet` custom CREATE2 → `0x4e59…956C`, deploy panel → floret signer), `utils/launch` retired | the three flows deploy through the new system on a testnet with the same addresses the old flow produced where CREATE2-equivalent, and recorded state |
+| D-13 | **per-chain-args path** | config-driven per-chain salt + the CREATE3 hop for the cases that truly need one address across chains with different args (none today, but the interface is ready) | `AttestationHub`/`LeanProofRegistry` (verify per chain), `FutarchyFactory`, `CallProofVerifier`, `BatchHardVerifiers`, `PrawnaProxy` (owner→initialize), `CreativeGate`/`ModelManager` (UUPS init) all deploy and initialize atomically |
+| D-14 | **build linking** | link internal libraries into initcode before address prediction (prawna `BlobKzg`/`ChunkLib`; steel-restole's local libs, no submodules) | predicted addresses match after linking; a repo with no git submodules builds and deploys with pinned solc settings |
 
-Order: D-1 → D-2 → D-3 → D-4 → D-5 → D-6 → D-7 → D-8 → D-9 → D-10.
+Order: D-1 → D-2 → D-3 → D-4 → D-5 → D-6 → D-7 → D-8 → D-9 → D-10 → D-11 → D-12 → D-13 → D-14.
 
 ## 5. Risks and open questions
 
@@ -372,6 +462,27 @@ Order: D-1 → D-2 → D-3 → D-4 → D-5 → D-6 → D-7 → D-8 → D-9 → D
 - **Railgun removal is cross-repo.** It touches `eth-utils` (contract-api,
   private-rail, railgun-vendor), `sphinc-wallet/web`, `sc`, `floret`; each has its
   own lockfile/tests. D-9 is a separate PR chain, not one commit.
+- **Per-chain-arg contracts are the norm, not the exception** (§0.4): 10 of 17
+  inventoried repos have at least one contract whose constructor args differ per
+  chain. If the system only supported chain-independent initcode it would exclude
+  most of the link. The per-chain-salt rule (§2.3) is therefore load-bearing, and
+  the "same address everywhere" claim applies only to the constructor-free class.
+- **Owners are contracts.** Almost every permissioned contract's owner is a Safe,
+  a floret account, or a WOTS+C account — never the deployer key. The config must
+  carry that address per project (and per chain where the owner differs) and the
+  batcher must set it atomically, or a deploy can leave a contract owned by a key
+  that already moved on.
+- **No forge script exists in most repos** (§0.4). If adoption required a
+  `script/Deploy.s.sol`, most of the link would not adopt. The declarative config
+  is the smallest contract each repo can satisfy (artifact + args + owner).
+- **Custom CREATE2 already exists** (`gkgoat-worker`'s `ModelWallet` from
+  `modelWalletBytecode + manager`, `sc`'s primed forwarder, `sphinc-wallet`'s
+  beacon salt): those derive addresses differently today. Migrating them changes
+  addresses — a deliberate, announced break (the new address is the one the state
+  file records), not a drop-in.
+- **Two repos did not reply** (`pico-evm` t-7626, `mythos` t-7e8e) — the inventory
+  row for `mythos` is from reading the repo directly; `pico-evm` has no contracts
+  in the inventory and should be confirmed before D-11 closes.
 - **Open:** should the state file live in each project repo (`<project>/deploy-state/`)
   or in the `deploy` repo (`state/<project>/<chain>.json`)? The plan leans **in the
   project repo** — the state is part of what is released, and the deploy tool is
