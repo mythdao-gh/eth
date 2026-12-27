@@ -374,7 +374,7 @@ Each row is a PR in that repo; the shared package lands first (§8, G-1).
 | corelay | `StreamRegistry`, `PaymentGate` | no owner / immutable `_owner` | `StreamRegistry` → `BeaconProxy` + `PermissionlessBeacon`; `PaymentGate` core + `OwnedBeacon`; **bind the implementation/version** in gate cache keys and proof inputs; `policyEpoch` bumps on upgrade |
 | mpmq | verifiers, accounts/signers | plain, all immutables | **permissionless beacons only** around verifiers (a permissioned beacon over a verifier is a signature backdoor); accounts/signers stay plain or permissionless-beacon; `MayoPrivateSigner`/`MayoNaysayer` excluded; no governance code |
 | mythos | `MythosCore`, `MythosDecider`, peripherals | `admin` + immutables; `code[]` carriers | cores + `OwnedBeacon`; immutables → initialize; `admin` → authority (an `admin`-shaped gate or `isAuthorized`); **exempt**: `MythosInterp`, `MythosGas`, the `extcodecopy` carriers **and their delegatecall impls**, and the admin-registered handlers (`EvmHandler`/`WarpHandler`/`ZkHandler` — migration = `setHandler`, not a beacon); verifier → permissionless beacon only |
-| gkgoat-worker | `CreativeGate`, `ModelManager`, `ModelWallet` | UUPS + `AccessControl` `owners[]`; custom CREATE2 | cores (roles stay for config) + `OwnedBeacon` (upgrade authority moves to the beacon); `ModelWallet` beacon-aware `predictWallet` + versioned salt (pre-funded counterfactuals keep their address); browser artifacts resolve `beacon.implementation()` |
+| gkgoat-worker | `CreativeGate`, `ModelManager`, `ModelWallet` | UUPS + `AccessControl` `owners[]`; custom CREATE2 | cores (roles stay for config) + `OwnedBeacon` (upgrade authority moves to the beacon); `ModelWallet` beacon-aware `predictWallet` + versioned salt (pre-funded counterfactuals keep their address); **CreativeGate's address must be preserved** (risc0 guest journals bind `gate`) — an in-place shim through the existing UUPS slot like prawna, or an explicit migrate+reconfig; **exempt**: `ShimSafeFactory`, `Shim` (dual-sig admins, no proxy), `DelegatedX402Payer` (one-shot per policy); `ModelWallet` may stay immutable (leaf) or become a `BeaconProxy`; browser artifacts resolve `beacon.implementation()` |
 | blobvernance | `DataRegistry`, `AttestationHub`, `LeanProofRegistry` | ctor owner / dead owner; **no `transferOwnership` anywhere** | cores + `OwnedBeacon` (the bootstrap authority is an initialize param — the lack of a handoff function is moot once `owner` is gone); `publish` **must stay directly callable** (reads `blobhash(i)` from the publishing tx — a relayer/committee envelope would read 0); `setScheme` is a live semantic upgrade over all records of that scheme (freeze `isBlobAnchored` into the record at publish if wanted); drop the dead `LeanProofRegistry.owner`; **exempt**: `KzgBlobScheme`/`MerkleCommitment`/`BlobLib` (stateless), `FutarchyFactory` (plain ctor factory) |
 | utils/account, utils/wots | shells, kernels, factories | permissionless, per-user | **out of scope for governance** (the user's choice, not governance) |
 
@@ -494,6 +494,17 @@ idle 27h). Summary of each reply and what it changes in the plan:
   scripts → beacon flow. Wants: shared beacon + owner adapters (EOA /
   owners[] / futarchic), CREATE2 beacon-proxy factory + versioned salt,
   AuthCore, committee registry, versioned bytecode-hash registry.
+  Follow-up reply (same day): **exempt** `ShimSafeFactory` (stateless, immutable
+  factory), `Shim` (no owner/upgrade; two fixed admins, dual-sig rotation),
+  `DelegatedX402Payer` (one-shot per policy), and `ModelWallet` may stay
+  immutable; **load-bearing**: `CreativeGate` (risc0 guest journals bind the
+  gate address — `abi.encode(claimer, chainId, gate, commitment, expiresAt)` +
+  batch journal word[2]; browser checks `config.gate`; worker config pins
+  `gate` per chain ⇒ new address orphans live journals/proofs — in-place UUPS
+  shim or explicit migrate+reconfig), `Shim`/`ShimSafeFactory` (counterfactual
+  agent Safe addresses derive from factory + shim, fundable before deploy),
+  `ModelManager` (`predictWallet` includes `address(this)` ⇒ a new manager
+  address is a new wallet universe, versioned salt covers it).
 - **blobvernance (t-02d3)**: `DataRegistry` ctor owner, `AttestationHub` ctor
   owner, `LeanProofRegistry` dead owner; **all constructor-initialized**;
   futarchy/blobs/lean-zk branches **unmerged** (plan against `main`, additive
@@ -558,7 +569,9 @@ overlap once G-5 lands; G-8 starts with the terminals that replied).
 - **The address is the identity.** Changing a proxy address changes the
   EIP-712 domain (BlobGit, OutcomeToken), CREATE2-derived addresses (prawna
   pieces), signed bindings (corelay), counterfactual wallet addresses
-  (gkgoat-worker `ModelWallet`), seeded trust roots (steel `LightClientAnchor`
+  (gkgoat-worker `ModelWallet`), **gate addresses bound into guest journals**
+  (gkgoat-worker `CreativeGate`), counterfactual Safe addresses derived from
+  `Shim`/`ShimSafeFactory`, seeded trust roots (steel `LightClientAnchor`
   `anchors[configID]`, seed-only-once), and proof inputs (corelay/mythos). Where a live
   address is load-bearing the plan keeps it (`BeaconResolver` shim for the
   prawna gateway) or requires an explicit new-deployment decision.
