@@ -216,11 +216,15 @@ CREATE2); "flow today" — what exists to migrate.
 - **R-4 No Railgun** — remove every RAILGUN dependency and code path from the
   deploy tooling (they are not post-quantum). The system must not import
   `@railgun-community/*` or `@mythdao/private-rail`.
-- **R-5 Signers: web + raw keys (+ floret)** — a signer interface with: a **raw key**
-  (`--key`, `PRIVATE_KEY` env, or hidden prompt — never a CLI arg), a **floret** web
-  signer (EIP-1193/6963 through the floret host, activation-gated as
-  `SPEC-user-activation.md` requires), and a **browser/QR** path for a human
-  wallet. All signers produce the same signed-tx bytes; the state file never
+- **R-5 Signers: web (standard wallets + WalletConnect + floret) + raw keys** — a
+  signer interface with: a **raw key** (`--key`, `PRIVATE_KEY` env, or hidden
+  prompt — never a CLI arg); a **web deployment page** that connects to **standard
+  injected wallets (EIP-6963 discovery picker)**, **WalletConnect** (the option
+  without an injected extension), and **floret** (the same EIP-6963 list), all as
+  EIP-1193 providers; and a **browser/QR** path for a human wallet. The UX is
+  compatible with floret's secure provider: the same activation-gated envelope
+  (`SPEC-user-activation.md`), one confirmation per transaction, no page-side key
+  material. All signers produce the same signed-tx bytes; the state file never
   records which one was used beyond provenance metadata.
 - **R-6 Permissioned and permissionless contracts** — a contract may have an owner
   / admin / initializer (permissioned) or none (permissionless). The deploy system
@@ -377,37 +381,95 @@ constructor-free rule any more — it is deployed with CREATE3 and `initCall`; t
 constructor-free pattern remains the preferred style for the chain-independent
 class (one address by CREATE2, no proxy hop, cheaper).
 
-### 2.4 Signers (R-5)
+### 2.4 Signers and wallet connection (R-5, web)
 
-One interface, three implementations, all returning a signed raw tx (so the
-broadcaster is identical):
+One **signer interface** (`address`, `send(tx)`) and, above it, a **wallet
+connection** layer that discovers a provider and routes a request through it. The
+signer is whatever provider the user connected with: a raw key, floret's own host,
+an EIP-6963 injected wallet, or WalletConnect.
 
-```ts
-interface Signer {
-  address: string;
-  send(tx): Promise<{ hash }>;        // or sign + broadcast through one path
-}
-```
+#### The connection options (what a user can pick on the deploy page)
+
+| connection | how it is found | who signs | note |
+|---|---|---|---|
+| **standard injected wallets (EIP-6963)** | `eip6963:requestProvider` / `announceProvider`, a picker when several announce | the injected wallet (MetaMask, Rabby, Brave, …) | the standard multi-wallet discovery — no `window.ethereum` guessing |
+| **WalletConnect** | `@walletconnect/ethereum-provider` / `sign-client` (v2), session over the relay, `eth_requestAccounts` | the remote wallet (mobile/desktop) | the only option that works without an injected extension |
+| **floret** | the same page's floret provider (`installEip6963Provider`, `floret-client.js`), a MessageChannel to the host | the floret host (standalone SW or linked site worker) | the preferred one when available; **same interface as the other two** |
+| **raw key / CLI** | `--key` / env / hidden prompt | the local key | the CLI path (§2.4a) |
+
+All three web providers are **EIP-1193** `{request, on}` objects, so one adapter
+`providerSigner(provider)` implements `Signer` for all of them. EIP-6963 discovery
+already lists floret alongside the others (`installEip6963Provider` announces
+`window.dispatchEvent('eip6963:announceProvider')`): the picker is one list, not a
+special-cased button. WalletConnect is added as a picking option that yields the
+same EIP-1193 provider.
+
+#### The floret provider is one of the choices, not a bypass
+
+The UX must be **compatible with floret's secure provider** — i.e. the page may use
+a floret host, and when it does the same consent model applies:
+
+- **Activation-gated** (`SPEC-user-activation.md`): a deploy tx is a
+  `eth_sendTransaction` like any other. The page-edge witness (`activation` true
+  only when `navigator.userActivation.isActive`; `turn` the microtask counter) is
+  stamped by the floret client **after** the dApp hands the request over; the host
+  keeps the per-(origin, turn) signature chain (first needs activation, later need
+  the previous success, a user rejection blocks the turn, a non-user failure allows
+  only an identical retry). So a multi-tx deploy is **N separate confirmations**,
+  each a fresh user gesture on the page — the deploy page must render them as a
+  sequence (one row per intent), not batch them behind one click.
+- **Connected by the same standard**: floret is announced via EIP-6963 and picked
+  from the same list; a deploy page that uses the floret provider must not bypass
+  `floret-client.js` by messaging the worker directly (that is the same-origin
+  script limitation already documented for website mode — the page is the origin,
+  the worker only accepts link-connect from it).
+- **Refusals keep the codes**: 4100 when there was no consent (no activation), 4001
+  for a user rejection; the deploy page maps them to "needs a click" vs "rejected
+  by user" and resumes from the state file.
+
+#### Connection UX shape (for the deploy page)
+
+1. Provider picker (EIP-6963 list + WalletConnect QR). Selection persisted
+   (localStorage) but re-confirmed when `accountsChanged`/`chainChanged` fires.
+2. `eth_requestAccounts` → the signer address; `eth_chainId` → the chain; the page
+   shows the plan for that chain only (the state file is per chain).
+3. Per intent: build the tx (factory call for CREATE2, batcher call for CREATE3),
+   `eth_sendTransaction`, wait for the receipt, append to the state file. A read
+   (`eth_call`, `eth_getCode`, `eth_estimateGas`) is **not** gated and is used for
+   the preflight; a gated method is one confirmation per transaction.
+4. `wallet_switchEthereumChain` / (fallback `wallet_addEthereumChain`) when the
+   connected chain is not the target chain of the next intent — the two methods the
+   floret `eip1193` module does **not** implement today, so the picker falls back to
+   "switch in your wallet" when the provider answers 4200.
+5. A failed or rejected tx leaves the intent pending; the page re-offers it (and a
+   different wallet can pick it up: the state file names no signer).
+6. The page never sees a mnemonic or private key — for **any** of the three
+   providers. (floret: the host holds the key; EIP-6963: the extension; WalletConnect:
+   the remote device.)
+
+#### WalletConnect specifics
+
+`@walletconnect/ethereum-provider` v2 (or `sign-client` + the `universal-provider`)
+gives an EIP-1193 provider; the page creates a session with the projectId and the
+chain list, opens the QR, then `eth_requestAccounts`. The provider's
+`eth_sendTransaction` is the same call as any other; `eth_signTypedData_v4` is
+available for a typed-data path if a contract verification needs one. Adds one
+dependency, loaded lazily only when the user picks WalletConnect (not in the base
+bundle). No session keys, no relay state stored beyond the WC client's own storage.
+
+#### 2.4a Raw key / CLI (+ browser/QR print)
 
 - **raw key** — `--key 0x…`, `PRIVATE_KEY`/`DEPLOY_KEY` env, or hidden stdin prompt
-  (never argv, never logged). Mirrors `eth/utils/launch/src/signer.js` (precedence
-  key → mnemonic → hidden prompt).
-- **floret** (web / linked) — the deployment page is a floret frontend: it builds
-  the tx and asks the **floret host** to sign/send through the EIP-1193 provider,
-  which is activation-gated (`SPEC-user-activation.md`): a deploy click is a user
-  gesture, the host sees `activation: true`, the chain applies. The page never
-  sees key material; it holds the deployment plan and the state file, and gets a
-  tx hash back. This is the **web deployment** path compatible with floret's
-  security model: `MessageChannel` to the host (standalone SW or linked page), the
-  same envelope as any provider request, and the host is the only signer.
-- **browser/QR** — for a human with a separate wallet, the CLI prints an unsigned
-  tx / a wallet-connect-able payload; the signed bytes come back; the CLI
-  broadcasts. Useful when no local key and no floret.
+  (never argv, never logged). Same precedence as `eth/utils/launch/src/signer.js`.
+- **browser/QR print** — for a human with a separate wallet, the CLI prints an
+  unsigned tx (or a WalletConnect URI) and reads the signed bytes back; the CLI
+  broadcasts. Same intents, same state file.
 
 **The web deployer is the same package**: `@mythdao/deploy` ships a browser entry
-(`src/web.js`) that takes the same config + state and calls the floret provider.
-The CLI and the page share the intent/state logic, so a deploy started in the
-browser can be resumed from a key (or the reverse).
+(`src/web.js`) that takes the same config + state and calls whichever EIP-1193
+provider the user connected with — floret, EIP-6963 or WalletConnect. The CLI and
+the page share the intent/state logic, so a deploy started in the browser resumes
+from a key (or the reverse).
 
 ### 2.5 Chains and funding (R-7, absorbing `launch`)
 
@@ -490,7 +552,7 @@ by design here; privacy of *deployment* is out of scope now).
 | D-2 | **factory + CREATE3 batcher (assembly) + Halmos proof** | `Deployer` wrapper for `0x4e59…956C`; `Batcher.deploy3AndCall` in **raw EVM assembly**; a Solidity `BatcherRef` spec; a **Halmos equivalence proof** (success/revert, return data, proxy+contract addresses, delegated calldata, storage, logs, balances — all symbolic inputs); `forge test --symbolic` pre-check | Halmos reports no counterexample; predicted CREATE3 address == actual on anvil; atomic initialize; re-run refused; revert on mismatch |
 | D-3 | **build** | `deploy build`: artifact → `initcode`, `salt`, `predicted`; content-hash `version`; a `deploy.config.json` shape | a project's contracts + addresses are computed offline from the config |
 | D-4 | **state** | append-only per-chain state file, atomic write (temp+rename), merge-by-intent, `check` vs chain, `status` view | two concurrent writers produce a valid merged file; a resume skips done intents and continues pending |
-| D-5 | **signers** | raw key (env/hidden prompt), floret web/extension signer (EIP-1193, activation-gated), browser/QR print | each produces the same signed tx for the same intent; a deploy started with one resumes with another |
+| D-5 | **signers + wallet connection** | raw key (env/hidden prompt); a **wallet-connection layer** over EIP-1193: EIP-6963 picker, **WalletConnect v2** (lazy-loaded), floret (same EIP-6963 list), and the provider→signer adapter; browser/QR print. UX: per-intent confirmation, activation-gated envelope where the provider is floret, chain switch, refusals mapped (4100 needs a click / 4001 user rejection) | each provider produces the same signed tx for the same intent; a deploy started with one (e.g. WalletConnect) resumes with another (e.g. raw key or floret); floret-signed deploys are refused without page activation and succeed with it |
 | D-6 | **chains + funding** | the chain table (1, 8453, 42161, 11155111, 84532, 421614, 10, 31337), RPC fallback, `blocked: funds` reporting, funding ported from `launch`/`deploy.sh` | a deploy on Base Sepolia from zero balance reports `blocked: funds`; after a top-up (any wallet) the same state resumes and finishes |
 | D-7 | **permissioned/permissionless** | owner/initialize/finalize steps; the no-owner form | a permissioned contract is initialized atomically and renounced by a separate intent; a permissionless one needs no init call |
 | D-8 | **verify** | Etherscan V2 + Blockscout verify with exact build inputs | all deployed contracts verify on the explorer |
@@ -528,6 +590,20 @@ Order: D-1 → D-2 → D-3 → D-4 → D-5 → D-6 → D-7 → D-8 → D-9 → D
   finalize). The web flow must show each tx as its own confirmation — a deploy is
   not a "one-click drain" and must not try to be. Multi-tx deploys in web mode are
   N separate activation-gated requests, each reviewed.
+- **Wallet-connection support across providers.** EIP-6963, WalletConnect and floret
+  differ in `accountsChanged`/`chainChanged` timing, in whether
+  `wallet_switchEthereumChain` is implemented (floret's `eip1193` module does not
+  implement it today — returns 4200), and in whether a request can be replayed. The
+  connection layer must treat a provider as a black box: re-confirm the chain
+  before each intent, map 4200 on a switch to "switch manually", and re-offer a
+  pending intent after a rejection rather than replaying the request. The one
+  invariant across all of them: the page holds no key material.
+- **WalletConnect brings a relay dependency and a projectId.** It is the only
+  connection that needs a third-party service (the relay) and a configured
+  projectId; keep it lazy-loaded and optional, and fall back to the other two
+  without losing the state file. A WalletConnect session is also the only one whose
+  signer can disappear mid-deploy (closed app) — the intent stays pending, which
+  the state file already handles.
 - **What "resumable by any wallet" means for provenance.** The state records the
   signer address/kind per tx; it does not (and must not) record a key. A resume by
   a different wallet is visible in the records — which is desirable for auditing.
