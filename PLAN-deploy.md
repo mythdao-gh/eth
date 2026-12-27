@@ -1,6 +1,19 @@
 # PLAN: `mythdao-deploy` — a resumable, deterministic deployment system
 
-Status: **plan** · 2026-12-26 · research done, nothing built yet
+Status: **implemented** · 2026-12-26 — repo `mythdao-gh/deploy` (`@mythdao/deploy`),
+private; state files live in each project repo (per the user's decision:
+`<project>/deploy-state/<chainId>/<project>.json`).
+
+Built: EIP-7997 factory math + CREATE2/CREATE3 (`src/deterministic.js`); the
+assembly `Batcher` + Solidity `BatcherRef` (`contracts/`), 3 forge tests
+(equivalence, CREATE3 address, atomic init); the state file
+(`src/state.js`), config/chain table (`src/config.js`), planner
+(`src/plan.js`), signers/connection (`src/wallets.js`: key, EIP-1193/EIP-6963,
+WalletConnect, floret), runner (`src/run.js`), CLI; 13 node tests incl. an
+anvil e2e (predicted == on-chain for CREATE2 + CREATE3, resume skips done
+intents); `spec/SPEC-deploy.md`. Halmos is not installed on this machine — the
+`checkEquivalence` function is in `contracts/test/BatcherEquivalence.t.sol` and
+runs under `halmos --function check` once installed (D-2 remainder).
 
 A **separate repo**, `mythdao-gh/deploy` (the `eth` workspace's per-project repos are
 independent; this one is a new tool, not a contract package). Goal: deploy contracts
