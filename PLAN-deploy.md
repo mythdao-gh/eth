@@ -42,39 +42,36 @@ proposition is literal: 69 B vs CreateX 11.8 KB, create2deployer 1.6–2.7 KB, S
 Consequences the system must honour:
 
 - **CREATE2 addresses depend on the initcode**, so per-chain constructor arguments
-  change the address. The pattern to use: **constant initcode + a deterministic
-  address independent of chain config** — i.e. deploy a constructor with no
-  per-chain args (or an implementation behind a proxy, or a primed forwarder whose
-  configuration is set post-deploy). Where an argument genuinely differs (WETH,
-  chainId), use a **CREATE3**-style hop (factory → transient proxy → CREATE, nonce 1)
-  only if required; otherwise keep the contract constructor-free and `initialize()`
-  in the same deployment transaction.
+  change the address. Two primitives answer it (§2.3): constructor-free contracts
+  deploy with CREATE2 and share one address; **any contract whose constructor args
+  differ per chain deploys with CREATE3** (factory → ephemeral proxy → CREATE, nonce
+  1), whose address depends only on the factory, salt and proxy — so it is shared
+  across chains as well.
 - Front-running: EIP-7997's own security note says a deployment whose initcode reads
   `ORIGIN`/`NUMBER`/etc. can be front-run with attacker parameters. Our contracts are
   fixed-initcode and constructor-free; any initializer is called atomically in the
-  same tx (`salt || initcode` cannot include a call — so use a tiny **deploy-and-call
-  batcher** contract, also deterministically deployed, that CREATE2s and then
-  initializes in one tx — or a factory whose `deploy(bytes32 salt, bytes initCode,
-  bytes initCall)` does it atomically).
+  same tx (`salt || initcode` cannot include a call — so the **assembly batcher**
+  (§2.3) is the deterministically deployed contract that CREATE2s/CREATE3s and then
+  initializes in one tx).
 - `predeploy` on future forks is automatic: the factory is already there.
 
 The `deploy` package therefore wraps exactly this factory: **`0x4e59…956C`, 69-byte
-runtime** with two salt rules, matching the two contract classes the inventory found
-(§0.4):
+runtime**, plus one primitive per contract class the inventory found (§0.4):
 
-- **Chain-independent initcode** (constructor-free): `salt = H(project, contract,
-  version)` — one address on every chain.
-- **Per-chain args** (owner, verifier, hub, gas token): `salt = H(project, contract,
-  version, chainId)` — a *reproducible* address per chain, recorded in the state
-  file. This is the honest promise: not "same address everywhere", but "the address
-  is a function of the release and the chain".
+- **Chain-independent initcode** (constructor-free): **CREATE2**,
+  `salt = H(project, contract, version)` — one address on every chain.
+- **Per-chain args** (owner, verifier, hub, gas token): **CREATE3**,
+  `salt = H(project, contract, version)` — the address depends on the factory, salt
+  and the ephemeral proxy, not on the initcode, so it is the *same* address on every
+  chain even though the constructor arguments differ (§2.3).
 
-`version` is a **content hash** of the built initcode (metadata included), so a
-rebuild of different bytecode under the same version is a different release (new
-salt) — not a silent redeploy. `salt` is always a hash — never a raw token — so it
-cannot be guessed or consumed by a third party, and the *contract* (not the
-deployer) chooses the version. A redeploy of the same version is a no-op (code
-already there) or a hard error if the existing code differs.
+`salt` never includes `chainId`. `version` is a **content hash** of the built
+initcode (metadata included), so a rebuild of different bytecode under the same
+version is a different release (new salt) — not a silent redeploy. `salt` is always
+a hash — never a raw token — so it cannot be guessed or consumed by a third party,
+and the *contract* (not the deployer) chooses the version. A redeploy of the same
+version is a no-op (the address already has code / the proxy exists) or a hard
+error if the existing code differs.
 
 ### 0.2 The pi-link "link"
 
@@ -146,12 +143,11 @@ CREATE2); "flow today" — what exists to migrate.
    - *Per-chain args* (attest hub/verifier, `LeanProofRegistry`, futures factory,
      prawna proxy owner, steel `CallProofVerifier`/`BatchHardVerifiers`, gkgoat
      all, mpmq verifiers, mythos gasToken): the address **will differ per chain**.
-     The plan's answer: **per-chain salt** (`keccak256(project, contract, version,
-     chainId)`), so the address is still *reproducible* per chain and recorded in the
-     state file — not a "same address everywhere" promise. CREATE3 is *not* needed
-     for this; it is only for the case where the *same* address must survive
-     *different* args, which is the `PrawnaProxy`-owner problem — solved better by
-     moving the owner into an `initialize` (a batcher call), not by CREATE3.
+     The plan's answer: **CREATE3 by default for the per-chain class** (§2.3) — the
+     address depends on the factory, salt and proxy, not on the initcode, so it is
+     the *same* address on every chain even though the constructor args differ.
+     The salt is `H(project, contract, version)` only — never a chainId — so a
+     per-chain deploy is not "reproducible per chain" but "shared".
 2. **Most repos have no deploy script at all** (attest, blobs, wots, account,
    steel-restole, mpmq, corelay, prawna, mythos, messaging). The system cannot
    assume a forge script; it must accept a **declarative `deploy.config.json`**
@@ -176,6 +172,35 @@ CREATE2); "flow today" — what exists to migrate.
    the build step must link internal libraries into initcode before the address is
    computed — the "build" milestone owns linking, not the deploy step.
 
+### 0.5 Tooling for the assembly-batcher equivalence proof (measured 2026-12-26)
+
+- **Halmos** (a16z/halmos): symbolic executor for EVM bytecode; a Solidity/Foundry
+  test function whose parameters are symbolic is checked with Z3, returning a
+  concrete counterexample or a proof over all inputs. **Not installed on this
+  machine** (no `halmos` on PATH; `pip 26.3` available, `uv` at `~/.local/bin/uv`).
+  Install at D-2 (e.g. `uv tool install halmos`), pin the version in the repo.
+- Halmos notes that shape the harness: symbolic `bytes` inputs cannot be declared as
+  test parameters (the array length must be fixed) — build them with
+  `svm.createBytes(len, name)` / `svm.createCalldata(contractName)` from
+  `halmos-cheatcodes`; or take `uint256` words plus a length symbol and slice.
+  It proves an assertion over a **bounded** region; for a batcher whose control
+  flow is a handful of branches (`calldata < 32`, `initCall` empty/non-empty,
+  `CREATE2`/`CREATE` fail, init call revert) the path space is small and exhaustive.
+- **Foundry 1.8.3 on this machine has native symbolic execution**:
+  `forge test --symbolic` runs `check*`/`prove*` tests (verified working: a
+  `checkSym(uint256)` passed with paths/queries/SMT counts). It does **not** have
+  `forge equivalence` (unknown subcommand at this version; upstream Foundry has
+  `forge equivalence`/`hevm equivalence`-style bytecode equivalence in the process
+  of landing). So:
+  - **Halmos is the proof of record** for the batcher (as asked),
+  - `forge test --symbolic` is the fast CI pre-check on the same assertions,
+  - `forge equivalence --code-a <assembly runtime> --code-b <BatcherRef runtime>` is
+    the drop-in third check once the pinned Foundry has it (no harness rewrite).
+- The proof target for the batcher is the **runtime bytecode**, not the Solidity:
+  both the assembly implementation and the Solidity `BatcherRef` spec are deployed
+  in `setUp` and exercised at the same call sites with the same symbolic inputs, or
+  compared bytecode-to-bytecode with `forge equivalence` where available.
+
 ## 1. Requirements (numbered, as in the other plans)
 
 - **R-1 Deploy like a build system** — a declared set of contracts and their
@@ -185,8 +210,9 @@ CREATE2); "flow today" — what exists to migrate.
   append-only JSON state per `(chain, project)`. No secrets in it (ever). Any signer
   with funds can resume at the first missing step.
 - **R-3 Deterministic deployment** — EIP-7997 factory `0x4e59…956C`; address
-  computed before sending and asserted after; same address on every chain for
-  chain-independent initcode, a reproducible per-chain address otherwise.
+  computed before sending and asserted after; **the same address on every chain**,
+  for both classes: CREATE2 for constructor-free initcode, CREATE3 for per-chain
+  constructor args (§2.3).
 - **R-4 No Railgun** — remove every RAILGUN dependency and code path from the
   deploy tooling (they are not post-quantum). The system must not import
   `@railgun-community/*` or `@mythdao/private-rail`.
@@ -206,7 +232,7 @@ CREATE2); "flow today" — what exists to migrate.
   `deploy.sh`) and **31337** as the local rehearsal chain. Each chain has a pinned
   RPC list, a gas strategy, and a funding path. Chain-independent contracts get the
   same address on all of them; per-chain-arg contracts get a reproducible per-chain
-  address (§2.3).
+  address (§2.3: CREATE3 for per-chain args).
 - **R-8 Verification** — every deployed contract is verified (Etherscan V2 /
   Blockscout-compatible) as a build step, with constructor args and the exact
   compiler settings from the build artifact.
@@ -254,7 +280,8 @@ overwrite.
       "version": "0x…",                // content hash of the build artifact
       "salt": "0x…",                   // keccak256(abi.encode(project, contract, version))
       "factory": "0x4e59b44847b379578588920cA78FbF26c0B4956C",
-      "predicted": "0x…",              // CREATE2 address, computed before sending
+      "primitive": "create2|create3",  // which of the two primitives (§2.3)
+      "predicted": "0x…",              // computed before sending, asserted after
       "tx": "0x…",                     // absent until broadcast
       "receipt": { "blockNumber": 123, "status": 1, "gasUsed": "…" },  // absent until mined
       "codeHash": "0x…",               // keccak256(runtime) — verified after mining
@@ -275,9 +302,10 @@ Rules:
   funds continues the same state. If the signer cannot pay, the step is left open
   and the next step says `"blocked": "funds"` (a status, not a mutation).
 - **Idempotent.** Re-running a step whose intent is done is a no-op. A second
-  broadcaster of the same intent is refused by CREATE2 (address already has code)
-  and the state records only the first receipt; a mismatch (code differs from the
-  predicted) is a hard failure.
+  broadcaster of the same intent is refused by CREATE2/CREATE3 (the address already
+  has code, or the proxy exists and its CREATE would fail) and the state records
+  only the first receipt; a mismatch (code differs from the predicted) is a hard
+  failure.
 - **Git-safe.** One record per line, sorted by intent; a `merge` of two files unions
   by intent and keeps the earliest receipt per intent. A `check` verifies the file
   against chain state (re-reads `eth_getCode` at `predicted` and compares
@@ -285,27 +313,69 @@ Rules:
 - **The view for humans** is derived, never edited: `deploy status` prints the
   table (done / pending / blocked:funds / drifted).
 
-### 2.3 The deterministic factory and the deploy-and-call batcher
+### 2.3 The deterministic factory, CREATE3, and the assembly batcher
 
-`0x4e59…956C` only does CREATE2 — it cannot call an initializer. For permissioned
-contracts (`initialize(owner)`), deploy in **one** transaction through a
-deterministically deployed **batcher** (itself a CREATE2 deployment of the same
-package, at a fixed address on every chain):
+Two deploy primitives, both anchored at the same EIP-7997 factory `0x4e59…956C`:
+
+**(a) CREATE2 — the chain-independent class.** Constructor-free initcode, one
+address everywhere: `salt = H(project, contract, version)`, one tx to the factory
+(`salt || initcode`). No owner, no initializer, no batcher needed.
+
+**(b) CREATE3 — every per-chain deployment, so the address is shared anyway.**
 
 ```
-Batcher.deployAndCall(bytes32 salt, bytes initcode, bytes initCall)
-    → CREATE2(salt, initcode)   // the contract
-    → (address).call(initCall)  // atomic initialize; revert if it fails
+proxy   = CREATE2(FACTORY, salt3, keccak256(proxyInitCode))   # salt3 = H(project, contract, version)
+address = CREATE(proxy, nonce = 1)                             # the ephemeral proxy deploys once
 ```
 
-The batcher is a plain contract with no owner; its address is itself computed from
-the same factory and a fixed salt, so the whole set (factory → batcher → contracts)
-is reproducible.
+The address depends on the factory, the salt and the proxy — **not on the
+contract's initcode or constructor args**. So a per-chain-arg contract (owner,
+verifier, hub, gas token, a UUPS initializer call) lands at **the same address on
+Ethereum, Base, Arbitrum, Optimism and every testnet** and still has different
+constructor arguments on each. This is now the **default for anything with per-chain
+args** (the 10-of-17 repos in §0.4), replacing the earlier "per-chain salt" rule:
+*salt is derived from `(project, contract, version)` only, never from `chainId`.*
 
-A contract with per-chain constructor arguments can't be CREATE2'd with the same
-address; the plan's answer: **constructor-free + initializer** (the pattern the
-`account`/`wots` packages already use) so the initcode is constant. CREATE3 is
-described as the escape hatch (§3) but not used by default.
+The batcher is one contract, invoked **once per deploy**, and it does the whole
+CREATE3 sequence plus the initializer atomically:
+
+```
+Batcher.deploy3AndCall(bytes32 salt3, bytes initcode, bytes initCall)
+    1. proxy = CREATE2(FACTORY, salt3, proxyInitCode)   // 30-byte ephemeral proxy
+    2. address = CREATE(proxy, 1)                      // the contract, via the proxy
+    3. if initCall.length != 0: (address).call(initCall)
+    4. revert the whole tx on any failure
+    5. return address
+```
+
+The batcher itself is a CREATE2 deployment of the same factory at a fixed salt,
+so `factory → batcher → proxy → contract` is reproducible and the whole set is
+already present or derivable on every chain.
+
+**The batcher is written in raw EVM assembly** (a Yul/Huff-style hand-written
+runtime, no Solidity compiler in the loop) so its bytecode is short, auditable, and
+version-stable — the address of a CREATE3 deployment depends on the proxy, and the
+proxy's initcode is a constant, so a compiler upgrade cannot silently change what
+the batcher is. Its **equivalence to a Solidity reference is proven with `halmos`**
+(§4, D-2):
+
+- a Solidity `BatcherRef` with the same `deploy3AndCall/1` semantics is the spec;
+- a Halmos correctness proof asserts, for **all** symbolic `(salt, initcode,
+  initCall, msg.sender, msg.value)`, that the assembly bytecode and `BatcherRef`
+  agree on: success/revert, return data (the address), the CREATE2/CREATE sequence
+  (the same proxy and contract addresses), calldata of the delegated CREATE, the
+  storage writes, and log/balance effects;
+- the harness may use `halmos-cheatcodes` (`svm.createBytes`) to build symbolic
+  calldata bytes of fixed length, and
+- since Foundry 1.8.3 on this machine exposes `forge test --symbolic` (native
+  symbolic execution; verified working here) but **not** `forge equivalence`, the
+  proof target is **Halmos** as you asked; `forge test --symbolic` is the
+  fast CI pre-check, Halmos the proof of record.
+
+A contract with per-chain constructor args therefore does **not** need the
+constructor-free rule any more — it is deployed with CREATE3 and `initCall`; the
+constructor-free pattern remains the preferred style for the chain-independent
+class (one address by CREATE2, no proxy hop, cheaper).
 
 ### 2.4 Signers (R-5)
 
@@ -364,6 +434,9 @@ browser can be resumed from a key (or the reverse).
   that calls `renounceOwnership()` / sets the final authority after the rest is
   deployed — a separate intent with its own record, so it can't be forgotten and
   is auditable.
+- **Per-chain args go through CREATE3** (§2.3), not through a per-chain salt: the
+  same address everywhere, the args (owner, verifier, hub, gas token) differ per
+  chain in `initCode`/`initCall`.
 - The deployer key is **never** the owner after finalization; the config names the
   owner (a Safe, a floret account, a WOTS+C account).
 
@@ -397,8 +470,10 @@ by design here; privacy of *deployment* is out of scope now).
   delegation; newer, needs 7702 on the chain and has its own front-running races;
   not needed while the 7997 factory is present on all targets. Noted as the
   fallback if a future chain lacks it.
-- **CREATE3** — use only where constructor args genuinely differ per chain;
-  the plan instead pushes constants out of constructors (initializer pattern).
+- **CREATE3** — now the **default for the per-chain class** (§2.3): the address is
+  the same on every chain even with different constructor args. The cost is one
+  extra CREATE hop per deployment (a 30-byte proxy); the chain-independent class
+  keeps plain CREATE2 and pays nothing.
 - **Forge scripts per chain** — what exists today (`launch`, `sc/deploy.sh`); not
   resumable, not git-state-driven, private-key-only, and re-does everything on a
   failure.
@@ -412,7 +487,7 @@ by design here; privacy of *deployment* is out of scope now).
 | id | milestone | deliverable | done when |
 |---|---|---|---|
 | D-1 | **repo + spec** | `mythdao-gh/deploy`: `SPEC-deploy.md` (state schema v1, factory, salt derivation, batcher ABI, signer interface, chain table), `SPEC-state.md` | an implementer can reimplement the state machine and the batcher from the docs alone |
-| D-2 | **factory + batcher** | Solidity `Deployer` wrapper for `0x4e59…956C` + the CREATE2 `Batcher.deployAndCall`; forge tests on anvil with the real factory | predicted == actual on CREATE2; atomic initialize; re-run refused; revert on mismatch |
+| D-2 | **factory + CREATE3 batcher (assembly) + Halmos proof** | `Deployer` wrapper for `0x4e59…956C`; `Batcher.deploy3AndCall` in **raw EVM assembly**; a Solidity `BatcherRef` spec; a **Halmos equivalence proof** (success/revert, return data, proxy+contract addresses, delegated calldata, storage, logs, balances — all symbolic inputs); `forge test --symbolic` pre-check | Halmos reports no counterexample; predicted CREATE3 address == actual on anvil; atomic initialize; re-run refused; revert on mismatch |
 | D-3 | **build** | `deploy build`: artifact → `initcode`, `salt`, `predicted`; content-hash `version`; a `deploy.config.json` shape | a project's contracts + addresses are computed offline from the config |
 | D-4 | **state** | append-only per-chain state file, atomic write (temp+rename), merge-by-intent, `check` vs chain, `status` view | two concurrent writers produce a valid merged file; a resume skips done intents and continues pending |
 | D-5 | **signers** | raw key (env/hidden prompt), floret web/extension signer (EIP-1193, activation-gated), browser/QR print | each produces the same signed tx for the same intent; a deploy started with one resumes with another |
@@ -423,7 +498,7 @@ by design here; privacy of *deployment* is out of scope now).
 | D-10 | **pi-link coordination** | file-based intents (already) + a `deploy claim`/`status` message convention through pi-link; no dependency on pi-link itself | two agents split the six chains from one state file; a commit-merge of the two state files is clean |
 | D-11 | **adoption: the standard `deploy.config.json` + per-repo onboarding** | one config per repo from the §0.4 inventory; the repos with *no* script (attest, blobs, wots, account, steel-restole, mpmq, corelay, prawna, mythos, messaging) get a config, not a `script/Deploy.s.sol` | each inventoried repo builds → `predicted` addresses offline; no repo needs forge-script boilerplate to deploy |
 | D-12 | **migration: existing flows** | `sc` (CreateX → EIP-7997; re-derive addresses without the `keccak256(salt)` guard), `markets` (`Deploy.s.sol` plain `new` + `launch.spec.json` → intents), `gkgoat-worker` (`ModelWallet` custom CREATE2 → `0x4e59…956C`, deploy panel → floret signer), `utils/launch` retired | the three flows deploy through the new system on a testnet with the same addresses the old flow produced where CREATE2-equivalent, and recorded state |
-| D-13 | **per-chain-args path** | config-driven per-chain salt + the CREATE3 hop for the cases that truly need one address across chains with different args (none today, but the interface is ready) | `AttestationHub`/`LeanProofRegistry` (verify per chain), `FutarchyFactory`, `CallProofVerifier`, `BatchHardVerifiers`, `PrawnaProxy` (owner→initialize), `CreativeGate`/`ModelManager` (UUPS init) all deploy and initialize atomically |
+| D-13 | **per-chain-args path (CREATE3)** | config-driven CREATE3 for the per-chain class; the batcher's `initCall` carries `initialize(owner)`/UUPS init atomically; the chain-independent class stays CREATE2 | `AttestationHub`/`LeanProofRegistry` (verify per chain), `FutarchyFactory`, `CallProofVerifier`, `BatchHardVerifiers`, `PrawnaProxy` (owner→initialize), `CreativeGate`/`ModelManager` (UUPS init) all land at the **same address on every chain** and initialize atomically |
 | D-14 | **build linking** | link internal libraries into initcode before address prediction (prawna `BlobKzg`/`ChunkLib`; steel-restole's local libs, no submodules) | predicted addresses match after linking; a repo with no git submodules builds and deploys with pinned solc settings |
 
 Order: D-1 → D-2 → D-3 → D-4 → D-5 → D-6 → D-7 → D-8 → D-9 → D-10 → D-11 → D-12 → D-13 → D-14.
@@ -464,9 +539,11 @@ Order: D-1 → D-2 → D-3 → D-4 → D-5 → D-6 → D-7 → D-8 → D-9 → D
   own lockfile/tests. D-9 is a separate PR chain, not one commit.
 - **Per-chain-arg contracts are the norm, not the exception** (§0.4): 10 of 17
   inventoried repos have at least one contract whose constructor args differ per
-  chain. If the system only supported chain-independent initcode it would exclude
-  most of the link. The per-chain-salt rule (§2.3) is therefore load-bearing, and
-  the "same address everywhere" claim applies only to the constructor-free class.
+  chain. If the system only supported CREATE2 on fixed initcode it would exclude
+  most of the link — hence **CREATE3 as the default for that class** (§2.3), so the
+  "same address everywhere" claim holds for both classes. The cost is one extra
+  CREATE hop; the re-run/idempotence rule becomes "proxy already exists and the
+  contract behind it has code" rather than "the CREATE2 address has code".
 - **Owners are contracts.** Almost every permissioned contract's owner is a Safe,
   a floret account, or a WOTS+C account — never the deployer key. The config must
   carry that address per project (and per chain where the owner differs) and the
@@ -496,5 +573,5 @@ Order: D-1 → D-2 → D-3 → D-4 → D-5 → D-6 → D-7 → D-8 → D-9 → D
 - **No upgrade/ownership framework beyond the declared steps** — upgrades are a
   separate (proxy) concern; this plan covers first deployment + initializer +
   finalize.
-- **No CREATE3 by default** — described as the escape hatch for per-chain
-  constructor args, which the constructor-free rule avoids.
+- **No CREATE3 for the chain-independent class** — those stay plain CREATE2 (one
+  hop less); CREATE3 is the default only for per-chain args (§2.3).
