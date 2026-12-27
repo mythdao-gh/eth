@@ -67,7 +67,7 @@ gkgoat-worker, blobvernance) and the wave plan for each repo.
 | autolift | `CellProxy` (BeaconProxy; `Store` **is** the beacon for Cells via `implementation()`) | `Store`, `StoreProxy`, `FundingCore` (`owner`) | `Store` must keep the `implementation()` (IBeacon) surface — its address is the Cell beacon |
 | sc | `PrimedForwarder` (forwarding facade, regular CALL — not delegatecall) + CREATE2 | `ModularTokenCore` + `IAuthorityModule` (`Owned`/`Role`/`GovernanceAuthority`/`Null`) | user-facing address = forwarder (chain-stable); impl is `CREATE(proxy, 1)` |
 | refuje | — | `RefujeProxy` (ERC1967Proxy) + `Refuje.__OwnableUpgradeable`, `upgrade(newImpl,data)` | none |
-| steel-restole | — | `BatchHard` UUPS (`owner`, `_authorizeUpgrade`) + inline `BatchHardProxy` + `BatchHardFactory` (`immutable implementation`) | 10 `immutable` fields (imageId, receipts, policy, callProof, optimismPortal) are per-proxy config today |
+| steel-restole | — | `BatchHard` UUPS (`owner`, `_authorizeUpgrade`) + inline `BatchHardProxy` + `BatchHardFactory` (`immutable implementation`) | 10 `immutable` fields total, but only **5 are per-instance config** that must become storage: imageId/receipts (CallProofVerifier, LightClientAnchor), policy/callProof (Direct/ZkVerifier), optimismPortal (OpSteel, abstract); `BatchHardFactory.implementation` stays an immutable deployer constant |
 | prawna | — | `PrawnaGateway` hand-rolled UUPS (`PrawnaProxy`, owner slot 0, `version` bump on upgrade); `BlobGate` single `owner` | **gateway address** derives CREATE2 piece addresses + `BlobGit` EIP-712 domain; loader watches `version` |
 | corelay | — | `PaymentGate` immutable `_owner`; `StreamRegistry` no owner | gate address is inside the Ed25519-signed binding + gate caches; proofs read views |
 | mpmq | — | none — no proxy, no owner, no initializer | **all immutables** (verifier, keyHash, safe, entryPoint); a permissioned beacon over a verifier is a signature backdoor |
@@ -368,7 +368,7 @@ Each row is a PR in that repo; the shared package lands first (§8, G-1).
 | `eth/utils/flow` | `FlowDeflator`, `SteelFlowExecutor` | ctor args | cores + `OwnedBeacon`; ctor args → initialize |
 | `eth/utils/guard` | `CompartmentGuard` | ctor `admin` | core + `OwnedBeacon`; `admin` → authority (`repair`/`registerModule`) |
 | `eth-utils` deploy | `Batcher` | plain | **exempt** (utility) |
-| steel-restole | `BatchHard`, `BatchHardFactory`, verifiers | UUPS + inline proxy + immutable factory | `BatchHard` core + `OwnedBeacon` (owner = executor/committee); factory deploys `BeaconProxy`; 10 immutables → initialize storage; verifier cores + `PermissionlessBeacon` |
+| steel-restole | `BatchHard`, `BatchHardFactory`, verifiers, `LightClientAnchor` | UUPS + inline proxy + immutable factory | `BatchHard` core + `OwnedBeacon` (owner = executor/committee); factory `create` deploys `BeaconProxy`; **5 per-instance immutables → initialize storage** (imageId/receipts, policy/callProof, optimismPortal); verifier cores + `PermissionlessBeacon`; **exempt**: `Steel.sol` libraries, `BatchHardFactory` (stateless deployer constant — like the `Batcher`), abstract `OpSteel` (no instance of its own), `CallProofDirect` optional (no state/config, but has an address identity so a permissionless beacon is consistent) |
 | prawna | `PrawnaGateway`, `BlobGate`, verifiers | hand-rolled UUPS + owner; `owner` on BlobGate | **address must be preserved** (CREATE2 pieces, BlobGit domain, loader `version`): upgrade the UUPS logic to a `BeaconResolver` shim that reads a beacon from a new slot and delegatecalls its core, then `OwnedBeacon`; new deployments use `BeaconProxy`; `BlobGate` core + `OwnedBeacon`; verifiers → `PermissionlessBeacon` |
 | corelay | `StreamRegistry`, `PaymentGate` | no owner / immutable `_owner` | `StreamRegistry` → `BeaconProxy` + `PermissionlessBeacon`; `PaymentGate` core + `OwnedBeacon`; **bind the implementation/version** in gate cache keys and proof inputs; `policyEpoch` bumps on upgrade |
 | mpmq | verifiers, accounts/signers | plain, all immutables | **permissionless beacons only** around verifiers (a permissioned beacon over a verifier is a signature backdoor); accounts/signers stay plain or permissionless-beacon; `MayoPrivateSigner`/`MayoNaysayer` excluded; no governance code |
@@ -412,6 +412,19 @@ idle 27h). Summary of each reply and what it changes in the plan:
   `BatchHardFactory.createPermissionless` (`owner=0`) becomes a permissionless
   beacon; no CREATE2 so addresses aren't binding. Wants: beacon pair,
   storage-extensible initialize, governance-owner adapter, AuthCore reuse.
+  Follow-up reply (same day): **exempt** `Steel.sol` (libraries),
+  `BatchHardFactory` (stateless deployer, like the `Batcher`), abstract
+  `OpSteel` (no instance of its own; its `optimismPortal` still becomes storage
+  in a concrete subclass), and optionally `CallProofDirect` (no state/config —
+  its address identity is why a permissionless beacon is consistent);
+  **load-bearing**: `LightClientAnchor` (consumers pin `anchors[configID]`,
+  seed-only-once ⇒ a re-deploy loses the seeded anchor — same class as
+  prawna's gateway), while `CallProofVerifier`/`DirectVerifier`/`ZkVerifier`
+  are only registered in a mutable `isVerifier` mapping (a re-deploy is a
+  re-registration); no EIP-712 domain anywhere. Precision: of the 10
+  immutables only **5 are per-instance config** (imageId/receipts,
+  policy/callProof, optimismPortal); `BatchHardFactory.implementation` stays
+  immutable.
 - **prawna (t-596f)**: `PrawnaGateway` + `PrawnaProxy` hand-rolled UUPS (owner
   slot 0, `version` bump read by the loader); `BlobGate` `owner`; `BlobGit` /
   `BlobGitVerifier` no owner, immutables. **Main blocker: the gateway address
@@ -498,8 +511,8 @@ overlap once G-5 lands; G-8 starts with the terminals that replied).
 ## 9. Risks and open questions
 
 - **Immutables → storage is the real cost.** Every repo has constructor args
-  that become initialize-set storage (steel 10 fields, mythos 5, mpmq's
-  `keyHash`/`safe`/`entryPoint`). The migration must freeze storage layouts per
+  that become initialize-set storage (steel's 5 per-instance config fields,
+  mythos's 5, mpmq's `keyHash`/`safe`/`entryPoint`). The migration must freeze storage layouts per
   core and add a layout test; a per-proxy `initialize` must be atomic with the
   proxy deploy (the `Batcher`'s `initCall`).
 - **A permissioned beacon around a security-critical core is a backdoor.**
@@ -510,7 +523,8 @@ overlap once G-5 lands; G-8 starts with the terminals that replied).
 - **The address is the identity.** Changing a proxy address changes the
   EIP-712 domain (BlobGit, OutcomeToken), CREATE2-derived addresses (prawna
   pieces), signed bindings (corelay), counterfactual wallet addresses
-  (gkgoat-worker `ModelWallet`), and proof inputs (corelay/mythos). Where a live
+  (gkgoat-worker `ModelWallet`), seeded trust roots (steel `LightClientAnchor`
+  `anchors[configID]`, seed-only-once), and proof inputs (corelay/mythos). Where a live
   address is load-bearing the plan keeps it (`BeaconResolver` shim for the
   prawna gateway) or requires an explicit new-deployment decision.
 - **`code[]` carriers cannot be proxies** (mythos): the engine reads the
