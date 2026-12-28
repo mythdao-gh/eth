@@ -557,14 +557,14 @@ idle 27h). Summary of each reply and what it changes in the plan:
   ERC-1967 stub, so a `BeaconResolver` cannot be new proxy bytecode — it must be
   a new implementation installed in `IMPLEMENTATION_SLOT` through the existing
   UUPS `upgradeTo`; the old logic gates the transition, then the beacon owns
-  upgrades and the old slot is cleared (never two authorities), and the core
-  must keep bumping `version` on a beacon upgrade or the loader's staleness
-  detection silently dies. **Correction (same day): the loader does NOT read
-  `version`** (grep of packages/loader, publisher, e2e and Foundry tests: no
-  `version()` read, no ERC-1967 detection) — prawna fixed the contract comment
-  and D-6 (`74163b6`). The requirement is withdrawn: nothing breaks if the core
-  does not bump `version`; it stays an informational signal a reader could
-  watch. MultiBeacon fit: **one id `prawna.Gateway`**; `BlobGate` on a separate
+  upgrades and the old slot is cleared (never two authorities). **Correction
+  (same day): the loader does NOT read `version`** (grep of packages/loader,
+  publisher, e2e and Foundry tests: no `version()` read, no ERC-1967
+  detection) — prawna fixed the contract comment and D-6 (`74163b6`). The
+  earlier "core must bump `version` or the loader's staleness detection dies"
+  requirement is **withdrawn**: nothing breaks if the core does not bump it; it
+  stays an informational signal a reader could watch (the plan must not carry a
+  false dependency into G-8). MultiBeacon fit: **one id `prawna.Gateway`**; `BlobGate` on a separate
   beacon/id so a single decision does not move both; the resolver **stores the
   id in a storage slot set at migration** (not an immutable in the shared
   implementation — one implementation per id otherwise). **Load-bearing**: the gateway address (CREATE2
