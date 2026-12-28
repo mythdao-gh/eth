@@ -1,15 +1,29 @@
-# the five projects are independent git repos — never nest them
+# every project is an independent git repo — never nest them
 sc/
 refuje/
 sphinc-wallet/
 autolift/
 wallitify/
 fakeable/
-# legacy local checkouts (moved into utils/):
-contract-api/
-batchcalls/
-utils/
 markets/
+# the eth/utils packages, split into per-package repos (2026-12-28)
+account/
+attest/
+auth/
+batchcalls/
+contract-api/
+encoding/
+extbuild/
+flow/
+governance/
+guard/
+launch/
+messaging/
+private-rail/
+railgun-vendor/
+wots/
+# retired monorepo
+utils/
 # workspace-local artifacts
 node_modules/
 node_modules/
