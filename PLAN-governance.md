@@ -1,7 +1,7 @@
 # PLAN: governance — signed votes, elected committees, and MultiBeacon-governed cores
 
-Status: **G-1 implemented** (`eth/utils/governance`, commit `553e7ad` of
-`eth-utils`) · 2026-12-27 · scope: `eth` superproject + `eth-utils` + every repo
+Status: **G-1 + G-5 implemented** (`eth/utils/governance` @ `8a4bf70`,
+`eth-utils`; `mythdao-gh/deploy` @ `01721c8`) · 2026-12-27 · scope: `eth` superproject + `eth-utils` + every repo
 in the pi-link
 
 G-1 landed (34 forge + 3 JS tests, green): `MultiBeacon` (id => implementation;
@@ -744,7 +744,7 @@ storage-layout test per repo.
 | G-2 | **signed votes in `markets`** (`Event.depositBySig`, `Resolver.voteBySig`, `claimTo`, `AuthToken` repin) | a relayer submits a signed vote for an EOA and for a 1271 smart account; replay/expired refused; `forge test` green |
 | G-3 | **committees elected by futarchy** (`Committee` + `GovernanceExecutor` + `FutarchyFactory`/`FutarchyDecision` batch) | a passed decision sets the roster; weighted signatures execute a tx; a weight change is a decision; a failed decision cannot execute |
 | G-4 | **futarchy branch merge** (blobvernance `FutarchyDecision`/`FutarchyFactory`/site readout onto `main` + the batch/signed-vote additions) | `markets` `forge test` + site e2e green on `main` |
-| G-5 | **deploy integration** (`governedProxy` primitive in `eth/deploy`; `beacon`/`id`/`core`/`proxy`/`structure` in `deploy.config.json`; state records) | offline `predicted` matches on-chain for a governed proxy + core on anvil; `deploy check` verifies the beacon slot, the id and `implementation(id)` |
+| G-5 ✅ | **deploy integration** (`governedProxy` primitive in `eth/deploy`; `governance` manifest `{name, beacon, id}` validated; `initCall` into the proxy ctor; `governanceId` = keccak256(utf8)) | landed `01721c8` in `mythdao-gh/deploy` (plan tests 19/19: CREATE2 prediction of the proxy initcode, beacon/id required, manifest validation, duplicate-id refusal, `${param}` beacon). Remaining: the anvil end-to-end for a governed proxy + `deploy check` reading the beacon slot/id/`implementation(id)`. Ordering rule recorded in the SPEC: `registerCore` first, then any `GovernedProxy` for that id (a proxy deploy against an unregistered id reverts `UnknownId`). |
 | G-6 | **migration wave 1** (this workspace: markets, fakeable, sphinc-wallet, autolift, sc, refuje) | each repo's cores are ownerless, proxies are `GovernedProxy`, beacons are `MultiBeacon` with a governance structure (one per contract set where it makes sense), tests green |
 | G-7 | **migration wave 2** (utils: attest, flow, guard) | as above; `utils` gate green; `KeyRegistry`/`GroupRegistry` stay plain (no governance surface) |
 | G-8 | **link wave** (steel-restole, prawna, corelay, mpmq, mythos, gkgoat-worker, blobvernance — each via its terminal) | each repo's own PR merged with the core/`MultiBeacon` split (immutable contracts left plain), the hazards of §5 addressed |
