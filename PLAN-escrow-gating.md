@@ -1,44 +1,43 @@
-# PLAN: common escrow, a PPOI list verifier wrapper, and modular funds gating
+# PLAN: common escrow, PPOI list wrapper, and wrapped escrows
 
-Status: **DRAFT v2 for review** · 2026-12-28 · scope: new package `eth/escrow`
-(`mythdao-gh/escrow`) + a full `mythos` migration + opt-in adopters in the link
+Status: **DRAFT v3 for review** · 2026-12-28 · scope: new package `eth/escrow`
+(`mythdao-gh/escrow`) + a full `mythos` migration + every adapter migrated
 
-v2 (this revision) folds in the four review decisions:
+v3 (this revision) makes two structural changes from v2:
 
-1. **A PPOI pass for a public transfer is just a list non-inclusion proof** —
-   submitted over public data, so nothing is hidden and no privacy mode exists.
-   One check, one proof shape.
-2. **A stale list root fails closed** — a root older than the configured
-   `maxAge` is a `false`, never an open gate, never a warning-only.
-3. **`mythos` migrates to the escrow protocol entirely** — the gas escrow state
-   moves out of `MythosCore` into the shared vault; no aliases, no adapter, no
-   second escrow left behind.
-4. **PPOI is a wrapper as well.** The PPOI wrapper *encapsulates the gate
-   logic* and *delegates the escrow* after the checks; the wrapped contract can
-   use the gate system to decide which senders are allowed; one wrapper
-   deployment can be shared across many contracts.
+1. **The gate system is removed.** There is no `MultiGate`/`IFundsGate`/`GatedFunds`
+   registry. Gating is **composed wrappers**: a wrapper is an escrow that *is*
+   the gate — PPOI escrows verify and, on pass, either open the escrow in
+   another contract (passing an escrow id forward) or just send/approve the
+   funds. Sender admission is an **optional sender allowlist** on the escrow
+   (who may fund it), and the wrappers are what gets allowlisted when a wrapper
+   is the only legal entry.
+2. **Everything migrates.** All escrow adapters move to the protocol, not just
+   mythos: `attest`'s `LeanProofRegistry`, `markets`' `Resolver` stake escrow,
+   and the mythos gas escrow. Each keeps its own storage keying only where its
+   identity is load-bearing; otherwise it opens a vault escrow.
 
-The shape is deliberately the `eth/governance` shape: a small shared seam
-(`IGovernanceStructure` there, `IEscrow`/`IFundsGate` here), a registry
-(`MultiBeacon` there, `MultiGate` here), and an opt-in base (`AttestationGate`
-there, `GatedFunds` here).
+The carried-over decisions from v2 still hold: a PPOI pass is a **list
+non-inclusion proof over public data** (no hidden mode, no attestation route); a
+**stale list root fails closed**; mythos migrates **entirely**; the PPOI wrapper
+is **shared** and **encapsulates the check logic**.
 
 ---
 
 ## 0. What exists today (measured 2026-12-28)
 
-### 0.1 Escrow surfaces already in the link
+### 0.1 Escrow surfaces already in the link (all migrate — §5)
 
 | where | what | keying | operations |
 | --- | --- | --- | --- |
-| `mythos/src/MythosCore.sol` §7.1 | **gas escrow** (wrapped-ETH `MythGas`) | `msg.sender` = the peripheral | `escrowBudget(amount, payer)` pulls `transferFrom(payer→core)`; `chargeGas(amount)` = partial draw (`spentOf += amount`); `settleGas()` pays `spent → gasRecipient` and `escrow − spent → payer`; views `escrowOf/spentOf/payerOf/gasRecipient/gasToken`; `IMythos.sol` declares the same five |
+| `mythos/src/MythosCore.sol` §7.1 | **gas escrow** (wrapped-ETH `MythGas`) | `msg.sender` = the peripheral | `escrowBudget(amount, payer)` pulls `transferFrom(payer→core)`; `chargeGas(amount)` = partial draw (`spentOf += amount`); `settleGas()` pays `spent → gasRecipient` and `escrow − spent → payer`; views `escrowOf/spentOf/payerOf/gasRecipient/gasToken` |
 | `eth/attest/src/LeanProofRegistry.sol` | task escrow (native ETH) | `taskId` | `openTask{value}` (payer = `msg.sender`), `claim` pays `author` when the hub attests + export available, `refund` after `deadline` |
 | `eth/markets/src/Resolver.sol` | stake escrow | `(roundId, voter)` | `vote` pulls `transferFrom`, `claim` pays out (escrow + reward) |
-| `eth/governance` | escrow-adjacent: `AuthVote` signatures + `AuthToken` EIP-3009 (`transferWithAuthorization` / `approveWithAuthorization`), `GovernanceExecutor` batch | — | signed, relayed, replay-windowed |
+| `eth/governance` | escrow-adjacent: `AuthVote` signatures + `AuthToken` EIP-3009 (`transferWithAuthorization` / `approveWithAuthorization`) | — | signed, relayed, replay-windowed |
 
-So there are **four** escrow shapes and no shared seam: two hold native ETH,
-two are ERC-20; one is a *meter* (draw-as-you-go), three are *holds*
-(all-or-nothing at settlement). A common interface has to cover both.
+Four escrow shapes, no shared seam: two hold native ETH, two are ERC-20; one is
+a *meter* (draw-as-you-go), three are *holds* (all-or-nothing at settlement). A
+common interface has to cover both, and v3 makes **all four** consumers.
 
 ### 0.2 The compliance/list layer (what "PPOI" means here)
 
@@ -50,19 +49,15 @@ Research (docs.railgun.org, "Private Proofs of Innocence", fetched 2026-12-28):
   PureFi, SlowMist, Chainalysis Sanctions Oracle — and a wallet generates a
   **proof of non-inclusion** against that dataset. Anyone may publish a list.
 - **Lists are keyed** (`listKey`); a user/wallet picks which lists apply (e.g.
-  EU vs US). PPOI nodes serve the proof data (`ppoi_*` JSON-RPC:
-  `ppoi_poi_events`, `ppoi_transact_proofs`, `ppoi_blocked_shields`,
-  `ppoi_submit_poi_events`, …).
-- The **only** user-facing effect is a delay (an "Unshield-Only Standby Period",
-  1 hour in current wallets) before a fresh shield can be spent forward; funds
-  can always be returned. It never gates the privacy system itself.
+  EU vs US). PPOI nodes serve the proof data (`ppoi_*` JSON-RPC).
+- The **only** user-facing effect is a delay (an "Unshield-Only Standby Period")
+  before a fresh shield can be spent forward; funds can always be returned.
 
-**The consequence for us (decision, v2).** A list check is a **non-inclusion
-proof** against a committed list root, and that is the whole check. The proof is
-submitted over public data (the subject and the list are public), so it is not a
-privacy mechanism here and we add no shielded/hidden mode and no attestation
-route: one commitment (a sha256 balanced Merkle tree of the list), one proof
-shape (`verifyOpening` non-inclusion), one failure rule.
+**Decision (v2, kept).** A list check is a **non-inclusion proof** against a
+committed list root and nothing else. The proof is submitted over public data
+(the subject and the list are public), so there is no hidden mode and no
+attestation route: one commitment (a sha256 balanced Merkle tree of the list),
+one proof shape (`verifyOpening` non-inclusion), one failure rule.
 
 We already have the tree: `blobs/src/MerkleCommitment.sol` is a **proof-bound,
 post-quantum sha256 balanced Merkle tree** — leaf `sha256(0x00‖leaf)`, node
@@ -71,31 +66,24 @@ post-quantum sha256 balanced Merkle tree** — leaf `sha256(0x00‖leaf)`, node
 same construction (`Sha256ListCommitment` in `escrow`, pinned against blobs' test
 vectors so a root computed on either side verifies on the other).
 
-**Stale roots fail closed (decision, v2).** Every list state carries an `epoch`
-and an `updatedAt`; a gate configures `maxAge`. If `block.timestamp − updatedAt
-> maxAge` the check returns `false` — a stale list blocks the action, and the
-wrapped system's pre-existing refund path is what returns the funds (the money is
-never stuck: `refund` is not list-gated). There is no "fail open with a warning"
-branch.
+**Decision (v2, kept). Stale roots fail closed.** Every list state carries an
+`epoch` and `updatedAt`; the list config sets `maxAge`. If `block.timestamp −
+updatedAt > maxAge` the check returns `false`. There is no "fail open with a
+warning" branch. Funds are not stuck: the escrow's `refund` is not list-gated.
 
-### 0.3 The gating precedent (`eth/governance`)
+### 0.3 The wrapper precedent (`AttestationGate`, `eth/governance`)
 
-- `MultiBeacon` holds `bytes32 id → impl` + a per-id **structure** (with a
-  default); every mutation is gated by `IGovernanceStructure.isAuthorized(id,
-  caller, next, proof)` — no owner in the beacon. `registerCore` is one-time and
-  gated by the *default* structure; `setStructure` is gated by the *current*
-  structure (so `NullStructure` is permanently frozen).
-- `GovernedProxy` (beacon slot + id slot) makes the **contract** independent of
-  the **implementation**, and `readGovernedProxy` (function-first, slot fallback)
-  is the shared read path; `deploy check` fails closed on governance-identity
-  drift; `BeaconRegistry` is a convenience index only.
-- The rules that made that work: *one contract on one beacon*, *the core is a
-  storage rewrite not a wrapper*, *an authorization-critical core never gets an
-  EOA authority*, and *the gate object is a small contract the beacon consults*.
-
-The gating plan (§4) is this exact pattern applied to **funds** instead of
-**code**; and the PPOI wrapper (§3) is the same pattern applied to **who may
-move funds at all**.
+- `AttestationGate` is the *opt-in base* pattern: a contract inherits it and calls
+  `_requireAttested`, with the hub address as configuration and `hub == 0` as
+  pass-through. v3 keeps this "opt-in base" idea but moves the *logic* into the
+  wrapper: the wrapped contract is not given a gate hook; the **escrow wrapper**
+  is the thing that checks.
+- `eth/governance`'s `MultiBeacon`/`GovernedProxy` give the storage-rewrite and
+  per-id governance pattern the escrow cores reuse (one `MultiBeacon`, a
+  `GovernedProxy` per core, `IGovernanceAuthority` for config).
+- The rules carried over: *one contract on one beacon*, *a core is a storage
+  rewrite not a wrapper*, *an authorization-critical core never gets an EOA
+  authority*.
 
 ### 0.4 Railgun removal context
 
@@ -109,32 +97,28 @@ proof-of-innocence check over a list anyone can publish.
 
 ## 1. Requirements
 
-- **R-1 — one escrow interface, shared with `mythos`.** A single Solidity seam
-  covers *fund → hold → (draw) → settle-or-refund* for native ETH and ERC-20,
-  for both the *meter* case (mythos: partial draws) and the *hold* case
-  (attest/markets: all-or-nothing). **`mythos` migrates to this protocol
-  entirely** (decision, v2): its gas escrow state and transitions move to the
-  shared vault; `MythosCore` keeps only forwarders so the engine and peripherals
-  are unchanged.
-- **R-2 — a PPOI wrapper.** It offers funded actions — `send`, `approve`,
+- **R-1 — one escrow interface.** A single Solidity seam covers *fund → hold →
+  (draw) → settle-or-refund* for native ETH and ERC-20, for both the *meter*
+  case (mythos: partial draws) and the *hold* case (attest/markets:
+  all-or-nothing). **Every escrow adapter migrates to it** (v3): mythos gas
+  escrow, `LeanProofRegistry`, `Resolver` stake escrow.
+- **R-2 — a PPOI list wrapper.** It offers funded actions — `send`, `approve`,
   `escrow` — and executes one only if the payer passes a **list non-inclusion
-  proof**; otherwise the funds are returned. It **encapsulates the gate logic**
-  and **delegates the escrow** after the check, and one deployment can be
-  **shared across contracts**.
-- **R-3 — a modular funds gating system.** Whether a gate is active, and which
-  gate, is configurable **independently of the wrapped contract** (the contract
-  only opts into an authority seam, as with `AttestationGate`), and the wrapped
-  contract uses it to decide **which senders are allowed**. A permissioned
-  escrow-based system can therefore be guarded by PPOI lists with no in-protocol
-  knowledge of the list.
+  proof**; otherwise the funds are returned. On pass it either **sends/approves**
+  the funds or **opens an escrow id in another contract and passes it forward**.
+  One deployment is **shared across contracts**.
+- **R-3 — gating by wrapped escrows, not a registry.** There is no gate registry
+  and no in-protocol hook. Gating is composition: a wrapper *is* an escrow whose
+  condition is a check; a wrapped escrow can require a specific wrapper, or an
+  optional **sender allowlist** (who may fund the escrow), and the wrappers are
+  what get allowlisted when a wrapper is the only legal entry.
 - **R-4 — fail closed, and no EOA authority over anything authorization-critical.**
-  A stale list root is a `false`; a missing list is a `false`; a reverting gate
-  is a `false`. The governance rule `.authority = never a bootstrap EOA` carries
-  over: `MultiGate`'s structure, and any gate deciding fund movement, is a
-  governance object.
-- **R-5 — coordinated over the pi-link.** The shared interface and the
-  conformance suite are published first; `mythos` (t-7e8e) migrates and reports
-  its conformance commit; adopters opt in one at a time.
+  A stale list root is `false`; a missing list is `false`; a reverting condition
+  is `false`; an allowlist that is unset admits nobody. Config authorities follow
+  the governance rule (never a bootstrap EOA).
+- **R-5 — coordinated over the pi-link.** The interface and the conformance suite
+  are published first; mythos (t-7e8e) migrates and reports its conformance
+  commit; adopters migrate one at a time.
 
 ---
 
@@ -155,7 +139,7 @@ struct EscrowTerms {
     address spender;     // who may `draw` (address(0) = nobody; the meter's engine)
 }
 
-/// Opaque to the escrow — the gate interprets it.
+/// Opaque to the escrow — the wrapper/condition interprets it.
 interface IEscrowCondition {
     /// May `escrowId` settle to its payee right now (with `proof`)?
     function isSatisfied(bytes32 escrowId, bytes calldata proof) external view returns (bool);
@@ -202,15 +186,15 @@ Design points, each tied to something that already exists:
   the *meter* case (mythos: engine draws per block, settlement sends drawn →
   `gasRecipient` and the remainder → payer) share the interface with a *hold*
   (all-or-nothing at a deadline).
-- **`condition` is an address, not a bool** — the pluggable seam for R-2 (`address(0)`
-  = unconditional; `PpoiListCondition` = list non-inclusion).
+- **`condition` is an address, not a bool** — the pluggable seam: `address(0)` =
+  unconditional; `PpoiListCondition` = list non-inclusion; any other wrapper's
+  condition is the same shape.
 - **`settle` takes a proof and does both branches** — matches `settleGas()`'s
   one-shot "spent → recipient, remainder → payer" and the `claim`/`refund` pair.
-- **Native ETH and ERC-20 are one shape** (`token == address(0)`), so a caller
-  treats both identically.
+- **Native ETH and ERC-20 are one shape** (`token == address(0)`).
 - **Fail-closed**: unknown id → revert `UnknownEscrow`; wrong status →
   `AlreadySettled`; a condition that reverts is `false` (non-satisfaction), not a
-  bubbled failure — a gate bug must not block a refund.
+  bubbled failure — a wrapper bug must not block a refund.
 
 ### 2.2 The reference `EscrowVault` (a core, not a new owner)
 
@@ -224,50 +208,38 @@ keccak256(abi.encode(uint256(keccak256("mythdao.escrow.v1")) - 1)) & ~0xff
 = 0x284965b43acdf69bc1ca477144fc3b92de4ff9d55e82b60ccf284e7d69b69e00
 ```
 
-There is **no owner**; config (which conditions are trusted for which escrow
-family, a fee recipient if any) is behind the `IGovernanceAuthority` seam, so a
+There is **no owner**; config (a fee recipient if any, which condition contracts
+are trusted) is behind the `IGovernanceAuthority` seam, so a
 `GovernanceExecutor`/`Committee` — never a bootstrap EOA — can change it (R-4).
 A contract that wants an escrow does not become a vault: it calls the one vault,
 so escrow state and balances are shared and there is a single place that answers
 "who holds these funds?".
 
-### 2.3 Full `mythos` migration (decision, v2)
+### 2.3 Escrow composition (replaces the gate registry)
 
-`mythos`'s gas escrow is lifted out of `MythosCore` into the escrow protocol.
-Because `MythosCore` is already a `GovernedProxy` core over a `MultiBeacon`
-(`mythdao.core.mythosCore.v1`, G-8), a storage rewrite is the sanctioned move
-(the governance plan's rule: *the core is a storage rewrite, not a wrapper*).
+v3's replacement for `MultiGate` is **composition on the escrow itself**:
 
-**What moves.** The escrow state leaves `MythosCore`'s `Layout` and lives in the
-vault, keyed by `id = bytes32(uint256(uint160(peripheral)))`:
-
-| `MythosCore` today | after migration |
-| --- | --- |
-| `Layout.escrowOf[peripheral]`, `spentOf[peripheral]`, `payerOf[peripheral]` | removed from `Layout` (the vault's `EscrowState` holds `amount`/`drawn`/`payer`) |
-| `Layout.gasToken`, `Layout.gasRecipient` | become the escrow's `terms.token` and `terms.payee`; the core keeps only the *defaults* it passes to `open` |
-| `escrowBudget(amount, payer)` | forwarder: `IEscrow(vault).open(id, terms, payer, amount)` where `terms = {token: gasToken, payee: gasRecipient, condition: 0, deadline: 0, partial: true, spender: engineOf(peripheral)}` |
-| `chargeGas(amount)` | forwarder: `IEscrow(vault).draw(id, amount)` (the engine is the escrow's `spender`) |
-| `settleGas()` | forwarder: `IEscrow(vault).settle(id, "")` (unconditional: drawn → `gasRecipient`, remainder → payer) |
-| `escrowOf/spentOf/payerOf/gasRecipient/gasToken` views | forwarders reading `IEscrow.escrowState` (ABI preserved, one storage read each) |
-
-**What does not change.** `MythosLibrary` (the inheritable engine), the
-peripheral contracts, the `epilogue`/`settleGas` call sites, the engine's gas
-accounting rules, and the `IMythos` gas surface names — the library keeps calling
-`_mythos().chargeGas(...)` / `_mythos().settleGas()`, and those now forward. The
-only behavioural difference is *where* the funds sit (the shared vault instead
-of the core) and that the vault enforces the same accounting (`drawn ≤ amount`,
-one-shot settle, no partial settle).
-
-**Conformance.** The shared suite (`eth/escrow/test/Conformance.t.sol`, an
-abstract contract) runs against `EscrowVault` and against a `MythosCore` wired to
-it, over the same scenarios: open/refund, open/settle-with-condition, partial
-draws (`drawn ≤ amount`, `settle` pays only the remainder), deadline ordering,
-unknown/duplicate ids, native vs ERC-20 parity, a reverting condition → refund
-not block, and the meter's `charge`-then-`settle` sequence.
-
-**One addition to `MythosCore`'s ABI:** `escrowStateOf(address peripheral)`
-returning the `EscrowState` shape (the three old views stay, reading through
-it), so an external reader has one call for the whole escrow.
+- **A wrapper is an escrow that is the gate.** `PpoiFundsWrapper` (and any other
+  wrapper) holds no funds and is not a registry: it checks, then either
+  `send`/`approve`s the funds or calls `IEscrow.open` on the vault **with the
+  condition attached** — or opens the escrow **in the wrapped contract** and
+  passes its escrow id forward (`openAndForward`).
+- **`openAndForward(target, id, terms, amount, proof)`** — the pass branch can
+  open an escrow *in another contract's* escrow space and hand the `id` to that
+  contract (returning it, and emitting it), so a PPOI pass can "escrow on behalf
+  of" a downstream system without that system knowing PPOI exists.
+- **Optional sender allowlist** (the sender-admission mechanism): an escrow can
+  carry an allowlist of **who may fund it** — either `address[]` (small) or a
+  committed root (`verifyOpening` membership), plus the `enforce` flag. When
+  `enforce` is on and the allowlist is unset, **nobody** may fund (fail closed);
+  when a wrapper is the only legal entry, **the wrapper address is the
+  allowlisted sender**. The wrapped contract never learns a list; it only sees
+  "sender must be allowlisted".
+- **Composition, not registration.** A downstream contract that wants "only a
+  PPOI-passing sender may fund my escrow" allowlists the wrapper's address; a
+  contract that wants a different policy allowlists a different wrapper. No
+  central registry, no owner, no gate ids — the policy is the set of contracts
+  whose addresses are on the allowlist (or whose conditions are attached).
 
 ---
 
@@ -281,25 +253,19 @@ A PPOI observation for us is a **list**, keyed by a `listKey`:
   `keccak256(abi.encode(uint256(keccak256("mythdao.ppoi.v1")) - 1)) & ~0xff`
   = `0x28b16008deca2c6158160f1cddb2a154e16ac832146c454abbd272a49b4ad900`):
   `listKey → ListState { bytes32 root; uint64 epoch; address provider; uint64
-  updatedAt; bool exists; }`, plus the list's kind (`denylist` = non-inclusion is
-  a pass; `allowlist` is the same check inverted, handled by the gate config, not
-  by a second proof shape).
-- **Who may update a list** is the K-4 pattern: a **provider signature**
-  (EIP-712 over `(listKey, root, epoch, chainId)` by a declared provider
-  address, `SignatureChecker`-uniform so a provider can be an EOA or a smart
-  account). The registry's own config (provider set, authority) is behind the
-  `IGovernanceAuthority` seam (R-4).
+  updatedAt; bool exists; }`.
+- **Who may update a list**: a **provider signature** (EIP-712 over `(listKey,
+  root, epoch, chainId)` by a declared provider address, `SignatureChecker`-
+  uniform so a provider can be an EOA or a smart account). The registry's own
+  config is behind the `IGovernanceAuthority` seam (R-4).
 - **The commitment** is a `sha256` balanced Merkle tree — the *same* construction
   as `blobs/src/MerkleCommitment.sol` (leaf `sha256(0x00‖leaf)`, node
   `sha256(0x01‖l‖r)`, split `2^⌊log2(n−1)⌋`, no promotion). We implement it in
   `escrow` (`Sha256ListCommitment`) rather than depending on `blobs` (blobs is a
-  link repo, not an org repo), and pin **cross-repo test vectors** so a root
-  computed by either side verifies in the other.
-- **Non-inclusion** is the only check: `isSatisfied` verifies that `subject`'s
-  leaf is **not** in the list root via `verifyOpening(root, index, leaf,
-  opening)` — a membership proof is the *negative* of the check, so the same
-  primitive answers both. There is no hidden-subject mode (decision, v2): the
-  subject is public, the proof is public data.
+  link repo, not an org repo), and pin **cross-repo test vectors**.
+- **Non-inclusion is the only check**: `verifyOpening(root, index, leaf,
+  opening)` proves the subject's leaf is **not** in the root (a membership proof
+  is the negative, so one primitive answers both).
 
 ### 3.2 The verifier (`PpoiListCondition`, an `IEscrowCondition`)
 
@@ -307,28 +273,27 @@ A PPOI observation for us is a **list**, keyed by a `listKey`:
 `abi.encode(address subject, bytes32 listKey, uint256 index, bytes32 leaf, bytes
 opening)`; it reads the registry for `listKey`, and:
 
-1. **fails closed** if the list is absent, `kind` is not a denylist, or the root
-   is **stale** (`block.timestamp − updatedAt > maxAge`) → `false`;
-2. verifies `leaf == sha256(0x00‖subject)` is **not** in `root` (a non-inclusion
-   opening: the `index`/`opening` witness proves the neighbouring leaves, so a
-   forged witness cannot claim absence) → pass;
+1. **fails closed** if the list is absent or the root is **stale**
+   (`block.timestamp − updatedAt > maxAge`) → `false`;
+2. verifies `leaf == sha256(0x00‖subject)` is **not** in `root` → pass;
 3. a proof that names a different `subject` (or a leaf that is not the subject's
    hash) → `false`.
 
-`maxAge` is per-gate config (default a conservative value set at deploy); a
-stale root blocks (decision, v2) — the refund path in the escrow is *not*
-list-gated, so funds are never stuck.
+`maxAge` is per-list config (default a conservative value set at deploy); a stale
+root blocks (v2 decision). `refund` is not list-gated, so funds are never stuck.
 
-### 3.3 The PPOI wrapper — shared, encapsulates the gate logic, delegates escrow (decision, v2)
+### 3.3 The PPOI wrapper — shared, encapsulates the check, delegates escrow
 
 `PpoiFundsWrapper` is the single entry point for a **list-gated** funded action,
-and it is one deployment that **many contracts share**:
+and one deployment is **shared across contracts**:
 
 ```text
 caller ──► PpoiFundsWrapper.<action>(...)
-              │  1. gate logic lives HERE (list keys, roots, staleness, sender policy)
+              │  1. the check logic lives HERE (list keys, roots, staleness)
               │  2. PPOI non-inclusion check (§3.2) — fail closed
-              ├─ pass ─► delegate: send / approve / IEscrow.open (the escrow protocol)
+              ├─ pass ─► send / approve the funds
+              │           or IEscrow.open(vault) with a PpoiListCondition attached
+              │           or openAndForward(target, id, …) — escrow id passed forward
               └─ fail ─► return (funds never move)
 ```
 
@@ -336,216 +301,180 @@ caller ──► PpoiFundsWrapper.<action>(...)
 | --- | --- | --- |
 | `send(token, to, amount, proof)` | transfer `from → to` (ERC-20 `transferFrom`, or ETH `call`) | return: nothing moved |
 | `approve(token, spender, amount, proof)` | `approve(spender, amount)` (or the `AuthToken.approveWithAuthorization` path) | return: no approval written |
-| `escrow(terms, amount, proof)` | `IEscrow(vault).open(id, terms, payer, amount)` with a `PpoiListCondition` attached, so the hold is list-gated | return: no escrow opened |
+| `escrow(terms, amount, proof)` | `IEscrow.open(vault, id, terms with PpoiListCondition, payer, amount)` | return: no escrow opened |
+| `escrowOnBehalf(target, id, terms, amount, proof)` | open the escrow in `target`'s escrow space with the condition attached and **return the escrow id** | return: no escrow opened |
 
-The three properties the wrapper carries:
+Properties:
 
-- **It encapsulates the gate logic.** Which lists apply, their `maxAge`, and the
-  sender admission rule are read out of the gate registry (`MultiGate`, §4) — not
-  out of the wrapped contract. A wrapped contract that has never heard of PPOI
-  gets a PPOI policy by pointing at the wrapper.
-- **It delegates the escrow.** The `escrow` branch does not hold funds itself: it
+- **It encapsulates the check logic.** Which lists apply, their `maxAge`, and the
+  proof decoding are the wrapper's; a wrapped contract that has never heard of
+  PPOI gets a PPOI policy by allowlisting the wrapper (or by receiving an escrow
+  the wrapper opened).
+- **It delegates the escrow.** The `escrow` branch holds no funds itself: it
   calls `IEscrow.open` on `EscrowVault` with the PPOI condition as the escrow's
-  `condition`, so the listing and the settlement are the same protocol object.
-- **It is shared across contracts.** One `PpoiFundsWrapper` deployment serves any
-  number of callers: it is stateless per call and its configuration is
-  `(vault, multiGate, gateIds[])` — so every contract that routes through it
-  shares one PPOI policy, and a repoint of the gate is one transaction for all of
-  them. (A contract with a *different* policy uses a second wrapper or a
-  different `gateId`; the wrapper is a configuration, not a singleton.)
-
-Rules the wrapper keeps:
-
-- **Check before moving.** Nothing is pulled and then returned on the happy
-  path; the "return" branch is a no-op for `send`/`approve` (the payer signed
-  nothing yet) and an explicit refund only for the pre-funded `escrow` path.
+  `condition`, so the check and the settlement are the same protocol object.
+- **It is shared.** One deployment serves any number of contracts; it is
+  stateless per call and its configuration is `(vault, listKeys[], maxAge)` — so
+  every contract that routes through it shares one PPOI policy, and repointing a
+  list is one transaction for all of them. A contract with a different policy
+  uses a second wrapper.
 - **Signature-pulled funds**: when the token is an `AuthToken` (e.g.
   `fakeable`/`ResolverStake`), the wrapper accepts the EIP-3009
   `transferWithAuthorization`/`approveWithAuthorization` form so a relayer can
   submit a list-gated transfer from a signer who never pre-approves.
-- **The wrapper holds no funds** and has no owner; its config is the gate seam.
+- **The wrapper holds no funds** and has no owner.
 
 ---
 
-## 4. The modular funds gating system (R-3)
+## 4. Sender allowlists (the admission mechanism)
 
-### 4.1 Mirror of governance, applied to funds
+The only sender-admission mechanism is an **optional allowlist on the escrow**
+(not a registry, not a hook):
 
 ```solidity
-struct GateContext {
-    address subject;   // the wrapped contract whose funds are being gated
-    bytes4  selector;  // the action
-    address caller;
-    address sender;    // who is asking to be admitted (the admission case)
-    address token;
-    uint256 amount;
-    bytes32 listKey;   // the PPOI list this action is checked against (or 0)
-}
-
-interface IFundsGate {
-    /// May `caller` move `amount` of `token` through `subject.selector`, and is
-    /// `sender` admissible? `proof` is gate-specific (a PPOI non-inclusion
-    /// opening, a stake record, a role signature).
-    function isAuthorized(bytes32 gateId, GateContext calldata ctx, bytes calldata proof)
-        external view returns (bool);
+struct SenderPolicy {
+    bool   enforce;      // false = anybody may fund; true = only listed senders
+    bytes32 root;        // committed root of the allowed senders (0 = none)
 }
 ```
 
-- **`MultiGate`** — the `MultiBeacon` analogue: `bytes32 gateId → IFundsGate`
-  plus a default gate, with **no owner**. Every mutation is gated by an
-  `IGovernanceStructure` (reuse `eth/governance` directly): `setGate(gateId,
-  gate, proof)` consults the *current* gate's structure (so a `NullGate` id is
-  frozen), `registerGate` is one-time and gated by the default structure, exactly
-  as `MultiBeacon` does for implementations and structures. Its storage is the
-  ERC-7201 namespace `mythdao.gate.v1`
-  (`0x5cc0b38441425b57d4125e8c2d9cb085150ecab73aae6c4e04fc76d751fa9a00`).
-- **`GatedFunds`** — the opt-in base (like `AttestationGate`): a wrapped contract
-  inherits it and calls `_requireGate(gateId, ctx, proof)`. It holds *one*
-  `IMultiGate` pointer; with `address(0)` the base is a pass-through (the
-  "not gated" deployment). Nothing else about the contract changes, and the set
-  of active gates lives in the `MultiGate`, **not in the contract** — so enabling,
-  disabling or swapping a gate never touches the wrapped contract's code or
-  storage.
-- **Two questions, one registry**: `isAuthorized` answers both *"may this action
-  move funds"* (the wrapped contract's own gate, e.g. an escrow payout) and
-  *"is this sender admissible"* (the admission gate the wrapped contract applies
-  to its callers). `ctx.sender` carries the subject of the admission check, so a
-  `RoleGate`/`StakeGate`/`PpoiListGate` can answer either.
-- **Gates shipped**: `NullGate` (always allow — the pre-gating default),
-  `PpoiListGate` (the §3.2 condition as a gate), `OwnedGate` (one owner, for
-  bootstrap), `StakeGate` (a stake threshold — the `sc` `GovernanceAuthority`
-  shape), `RoleGate`, and `AllowlistGate` (plain membership — the *sender
-  admission* default). Each is a small contract; the diverse-implementation rule
-  from the guard compartment is the pattern for anyone who wants several.
-
-### 4.2 How an existing permissioned system opts in (no in-protocol change)
-
-A permissioned escrow system keeps its own auth and adds exactly one thing: a
-`_requireGate` call at the fund-moving entry (and/or the sender-admission entry),
-and an `IMultiGate` pointer set at initialize. Examples, all **opt-in**:
-
-- `LeanProofRegistry.claim()`/`refund()` — gate the payout by a PPOI list, so a
-  task can pay only attested-and-innocent authors without the registry learning
-  what a list is. Its own `Task`/escrow shape is untouched.
-- `markets/Resolver` — a stake-gate or PPOI-gate per round, decided by the
-  existing governance structure rather than the resolver's code.
-- `corelay/PaymentGate` — gate a session purchase by a list; it already has the
-  authority seam and a price in storage.
-- `EscrowVault` itself — its `EscrowTerms.condition` can be a gate-backed
-  condition, which unifies the R-2 `escrow` branch and R-3: both consult the
-  **same** gate registry.
-
-Opt-in means: a repo that does not call `_requireGate` is unaffected, and a repo
-that does can still run with `gate == 0` (the pre-gating behaviour). That is the
-"independent of the wrapped contract" requirement (R-3).
-
-### 4.3 Non-negotiables carried from the governance plan
-
-1. `MultiGate` has no owner; the structure is the only authority, and the
-   structure may never be a bootstrap EOA for an authorization-critical gate
-   (a PPOI gate over fund movement is authorization-critical).
-2. One gate registry per project, like one beacon per project; gates are per
-   `(gateId)` not per contract, so one `PpoiListGate` serves many systems.
-3. A gate that reverts is a **no** (fail closed), never a pass; a stale list root
-   is a **no**; a missing list is a **no**.
-4. The read path is function-first with a slot fallback (`readGate` in
-   `escrow/js`, mirroring `readGovernedProxy`), and `deploy check` fails closed
-   on a gate-identity change if the deploy spec names one.
+- **Who may fund an escrow** is checked in `IEscrow.open`: when the escrow's
+  `SenderPolicy.enforce` is true, the caller (`payer`'s relayer / the funding
+  sender) must be in the allowlist (a plain `address[]` for small sets or a
+  `verifyOpening` membership for a committed root). With `enforce` on and an
+  unset allowlist, **nobody** may fund (fail closed, R-4).
+- **Wrappers are what get allowlisted.** When a wrapper is the only legal entry,
+  the wrapped contract puts **the wrapper's address** on the allowlist; the
+  wrapped contract then only sees "sender must be allowlisted" and never learns
+  a list. That is how "some permissioned escrow-based systems can be guarded by
+  PPOI lists (without requiring them in-protocol)" is expressed in v3.
+- **No separate gate objects**: a stake or role policy is just another
+  `IEscrowCondition` or another allowlist; an un-gated escrow is `enforce = false`.
 
 ---
 
-## 5. Per-repo dispositions
+## 5. Migration: everything, with no adapter left behind (v3)
+
+Every escrow adapter moves to `IEscrow`. The v2 "opt-in only, keep their own
+escrow" is replaced: there is one escrow protocol and all four consumers are on
+it. Each keeps its own *identity keying* (a task id, a round id, a peripheral
+address) because that keying is load-bearing for its callers; the *state and
+transitions* are the vault's.
+
+| consumer | escrow id | how it migrates |
+| --- | --- | --- |
+| `mythos` (`MythosCore` gas escrow) | `bytes32(uint256(uint160(peripheral)))` | **full migration (§2.3 of v2, kept)**: escrow state leaves `MythosCore`'s ERC-7201 `Layout` for `EscrowVault`; `escrowBudget`/`chargeGas`/`settleGas`/views become forwarders to `IEscrow.open`/`draw`/`settle`/`escrowState`; `MythosLibrary` and peripherals unchanged; `escrowStateOf` added |
+| `attest` (`LeanProofRegistry`) | the `taskId` | `openTask` → `IEscrow.open(vault, taskId, {token: 0, payee: author, condition: the existing attestation condition, deadline, partial: false, spender: 0}, msg.sender, msg.value)`; `claim` → `IEscrow.settle(taskId, proof)` (the condition checks the hub attestation + export availability); `refund` → `IEscrow.refund(taskId)`; `taskOf` reads `escrowState` |
+| `markets` (`Resolver` stake escrow) | `keccak256(abi.encode(roundId, voter))` | `vote` → `IEscrow.open(vault, id, {token: stakeToken, payee: voter, condition: 0, deadline: roundEnd, partial: false, spender: 0}, voter, stake)`; `claimTo` → `IEscrow.settle(id, "")`; the round's `escrowOf` reads the vault |
+| `escrow` itself (`EscrowVault`) | — | the reference backend for all three |
+
+**What does not change**: the callers' ABI names (`escrowBudget`, `chargeGas`,
+`settleGas`, `openTask`/`claim`/`refund`, `vote`/`claimTo`) stay as forwarders,
+so the engine, peripherals, dApp and tests keep calling what they call today; only
+the storage location and the transition rules move to one implementation. A
+`GovernedProxy` core storage rewrite is the sanctioned move for each (the
+governance plan's rule), and each repo's `out/`/`cache/` stays untracked.
+
+**Conformance.** The shared suite (`eth/escrow/test/Conformance.t.sol`, an
+abstract contract) runs against `EscrowVault` and against every migrated
+consumer over the same scenarios: open/refund, open/settle-with-condition,
+partial draws (`drawn ≤ amount`, `settle` pays only the remainder), deadline
+ordering, unknown/duplicate ids, native vs ERC-20 parity, a reverting condition
+→ refund not block, the meter's `charge`-then-`settle` sequence, and an
+allowlisted sender only.
+
+---
+
+## 6. Per-repo dispositions
 
 | repo | change | note |
 | --- | --- | --- |
-| `eth/escrow` (new, `mythdao-gh/escrow`) | the package: `IEscrow`/`EscrowVault`/`IEscrowCondition`, `PpoiListRegistry`/`PpoiListCondition`/`Sha256ListCommitment`, `PpoiFundsWrapper`, `IFundsGate`/`MultiGate`/`GatedFunds`/`NullGate`/`PpoiListGate`/`OwnedGate`/`StakeGate`/`RoleGate`/`AllowlistGate`, conformance suite, `spec/SPEC-escrow-gating.md`, `lib/governance` submodule pin | `governance` reused, not copied; `out/`/`cache/` untracked from day one |
-| `mythos` (t-7e8e) | **full migration** to the escrow protocol: escrow state leaves `MythosCore`'s layout for `EscrowVault`; the gas surface becomes forwarders; `escrowStateOf` added; conformance suite green against a wired core | one storage rewrite (sanctioned: it is a `GovernedProxy` core); `MythosLibrary` and peripherals unchanged |
-| `eth/attest` | `LeanProofRegistry` opts in to `GatedFunds` (gate on `claim`/`refund`) | its escrow stays in the contract for now; a later repin to `IEscrow` is a separate change |
-| `eth/markets` | `Resolver` opts in (gate per round); `ResolverStake` already `AuthToken` | opt-in only |
-| `corelay` (t-b371) | `PaymentGate` opts in (gate on `payForGrant`) | its authority seam already exists |
+| `eth/escrow` (new, `mythdao-gh/escrow`) | the package: `IEscrow`/`EscrowVault`/`IEscrowCondition`/`EscrowTerms`/`SenderPolicy`, `PpoiListRegistry`/`PpoiListCondition`/`Sha256ListCommitment`, `PpoiFundsWrapper` (`send`/`approve`/`escrow`/`escrowOnBehalf`), conformance suite, `spec/SPEC-escrow-gating.md`, `lib/governance` submodule pin | `governance` reused, not copied; `out/`/`cache/` untracked from day one |
+| `mythos` (t-7e8e) | **full migration** — escrow state leaves `MythosCore` for the vault; gas surface becomes forwarders; `escrowStateOf`; conformance green | one storage rewrite (sanctioned: it is a `GovernedProxy` core); `MythosLibrary` and peripherals unchanged |
+| `eth/attest` | `LeanProofRegistry` **migrates** to the vault (taskId-keyed escrow, the existing attestation check becomes the escrow condition) | its `claim`/`refund` become `settle`/`refund` forwarders |
+| `eth/markets` | `Resolver` stake escrow **migrates** to the vault (`keccak256(roundId, voter)`); `ResolverStake` already `AuthToken` | `vote`/`claimTo` become forwarders |
+| `corelay` (t-b371) | `PaymentGate` is *not* an escrow — a session grant, not a hold; it may use a wrapper for its price leg or stay as-is | no escrow to migrate |
 | `eth/blobvernance` | `DataRegistry` stays the *data* registry; no change | the list registry is new, in `escrow` |
-| others (prawna, steel-restole, mpmq, refuje, autolift, sphinc-wallet, sc, wallitify) | no change in this plan | listed for a future opt-in pass |
+| others (prawna, steel-restole, mpmq, refuje, autolift, sphinc-wallet, sc, wallitify) | no change in this plan | listed for a future pass |
 
 ---
 
-## 6. Non-goals
+## 7. Non-goals
 
 - **Not a shielded pool, not a private list check.** No note commitments, no
   nullifiers, no hidden subject. The PPOI pass is a **non-inclusion proof over
-  public data** (decision, v2); PPOI is carried as a list concept, not RAILGUN's
-  circuits.
-- **Not a PPOI node.** No `ppoi_*` JSON-RPC server, no list-provider scraping;
-  the registry takes provider-signed roots.
-- **Not an in-protocol list.** No core learns a list key; lists live in
-  `MultiGate`/`PpoiListCondition` config.
-- **No new authority over fund movement.** A gate never replaces the wrapped
-  system's own authorization; it *adds* a check (`_requireGate`), and a `NullGate`
-  is the pre-gating behaviour.
-- **No fail-open.** A stale root, a missing list, a reverting gate — all `false`.
+  public data**; PPOI is carried as a list concept, not RAILGUN's circuits.
+- **Not a gate registry.** No `MultiGate`, no `IFundsGate`, no `GatedFunds`
+  base, no gate ids. Gating is wrappers + optional sender allowlists (§2.3, §4).
+- **Not a PPOI node.** No `ppoi_*` JSON-RPC server, no list-provider scraping.
+- **Not an in-protocol list.** No core learns a list key; lists live in the
+  wrapper/condition config.
+- **No fail-open.** Stale root, missing list, reverting condition, unset enforced
+  allowlist — all `false`.
 
 ---
 
-## 7. Link coordination
+## 8. Link coordination
 
-- **t-7e8e (`mythos`)** — the full migration is §2.3: escrow state moves to the
-  shared vault (id = `bytes32(uint256(uint160(peripheral)))`), the gas surface
-  becomes forwarders, `escrowStateOf` is added, and the shared conformance suite
-  must be green against the wired core. `MythosLibrary` and peripherals are
-  unchanged; the layout change is a rewrite of `MythosCore`'s ERC-7201 struct
-  (which the governance plan already allows for a `GovernedProxy` core).
+- **t-7e8e (`mythos`)** — the full migration: escrow state moves to the shared
+  vault (id = `bytes32(uint256(uint160(peripheral)))`), the gas surface becomes
+  forwarders, `escrowStateOf` is added, the shared conformance suite must be
+  green against the wired core. `MythosLibrary` and peripherals unchanged.
 - **t-596f (`prawna`), t-0d1d (`steel-restole`), t-b371 (`corelay`), t-02d3
   (`blobvernance`)** — a notice that a new `eth/escrow` repo is coming with the
-  `IEscrow` seam, the shared `PpoiFundsWrapper`, and the `MultiGate` registry;
-  corelay is the first opt-in candidate (`PaymentGate`), the others are
-  unaffected unless they opt in.
-- **Coordination order**: publish the interface + conformance suite first (E-1),
-  then mythos migrates and confirms (E-2), then the PPOI registry + wrapper
-  (P-1, P-2), then the gate and the first adopter (M-1, M-2).
+  `IEscrow` seam, the shared `PpoiFundsWrapper`, and the sender allowlist; the
+  eth/* consumers (`attest`, `markets`) migrate in this plan; corelay's
+  `PaymentGate` is not an escrow so it is unaffected.
+- **Coordination order**: publish the interface + conformance suite (E-1), then
+  mythos migrates (E-2), then attest + markets (E-3), then the PPOI registry and
+  the shared wrapper (P-1, P-2).
 
 ---
 
-## 8. Milestones
+## 9. Milestones
 
 | id | milestone | done when |
 | --- | --- | --- |
-| E-1 | **`eth/escrow` package skeleton** — `IEscrow`, `IEscrowCondition`, `EscrowState`, `EscrowVault` core (ERC-7201 `mythdao.escrow.v1`, slot pinned by a derivation test), native+ERC-20, partial draw/settle/refund, authority seam, `SPEC-escrow-gating.md` | forge tests: open/refund; open/settle-with-condition; partial-draw accounting; deadline; native vs ERC-20 parity; unknown/duplicate ids; reverting condition → refund not block; slot pin; the abstract conformance suite runs green against `EscrowVault` |
-| E-2 | **mythos full migration** — escrow state leaves `MythosCore` for the vault; `escrowBudget`/`chargeGas`/`settleGas`/views become forwarders; `escrowStateOf` added; `MythosLibrary` and peripherals unchanged | mythos commit; `MythosCore`'s layout has no escrow fields; the shared conformance suite + mythos's existing 68 forge tests are green against the wired core; no second escrow remains |
-| P-1 | **`PpoiListRegistry`** — listKey → root/epoch/provider/updatedAt; provider-signed updates; governance-seam config; `Sha256ListCommitment` (identical construction to blobs', pinned cross-repo vectors); **stale root → fail closed** | forge tests: register/rotate a list; a forged update refused; root verifies against the blobs vector; epoch rules; a root older than `maxAge` makes the check `false` |
-| P-2 | **the condition and the shared wrapper** — `PpoiListCondition` (`IEscrowCondition`, non-inclusion only) + `PpoiFundsWrapper` (`send`/`approve`/`escrow`), **one deployment shared across contracts**, gate logic encapsulated in the wrapper, escrow delegated after the check, check-before-move, `AuthToken` signature path | forge tests: pass on a clear subject; refuse on a denied one and leave funds untouched; escrow branch opens a list-gated escrow on the vault; approve branch writes nothing on fail; two different contracts routed through the *same* wrapper share one policy; missing/stale list → fail closed; a forged non-inclusion witness refused |
-| M-1 | **the gating system** — `IFundsGate`, `MultiGate` (structure-gated, mirror `MultiBeacon`), `GatedFunds` base, `NullGate`, `PpoiListGate`, `OwnedGate`, `StakeGate`, `RoleGate`, `AllowlistGate`; ERC-7201 `mythdao.gate.v1` slot pinned; `readGate` js helper | forge tests: gate set/register structure-gating incl. frozen after `NullGate`; gate active/inactive independent of the wrapped contract (same bytecode, two deployments); a reverting gate = deny; failing gate leaves funds untouched; `sender` admission answered through the same registry |
-| M-2 | **first adopters** — `corelay` `PaymentGate` (gate on `payForGrant`), `markets` `Resolver` gate per round, `attest` `LeanProofRegistry` gate on `claim`/`refund` | each repo's suite green with the gate off (behaviour unchanged) and with a PPOI gate on; `deploy check` fails closed on a named gate-identity change |
+| E-1 | **`eth/escrow` package skeleton** — `IEscrow`, `IEscrowCondition`, `EscrowTerms`, `EscrowState`, `SenderPolicy`, `EscrowVault` core (ERC-7201 `mythdao.escrow.v1`, slot pinned), native+ERC-20, partial draw/settle/refund, sender allowlist enforcement, authority seam, `SPEC-escrow-gating.md` | forge tests: open/refund; open/settle-with-condition; partial-draw accounting; deadline; native vs ERC-20 parity; unknown/duplicate ids; reverting condition → refund not block; enforced allowlist admits only listed senders, unset enforced allowlist admits nobody; slot pin; the conformance suite green against `EscrowVault` |
+| E-2 | **mythos full migration** — escrow state leaves `MythosCore` for the vault; `escrowBudget`/`chargeGas`/`settleGas`/views become forwarders; `escrowStateOf`; `MythosLibrary` and peripherals unchanged | mythos commit; no escrow fields in `MythosCore`'s layout; conformance suite + mythos's existing 68 forge tests green against the wired core; no second escrow remains |
+| E-3 | **attest + markets migration** — `LeanProofRegistry` task escrow and `Resolver` stake escrow both move to the vault (their existing checks become escrow conditions; `claim`/`refund`/`vote`/`claimTo` become forwarders) | both repos' suites green; conformance suite green for both; `taskOf`/`escrowOf` read the vault |
+| P-1 | **`PpoiListRegistry`** — listKey → root/epoch/provider/updatedAt; provider-signed updates; governance-seam config; `Sha256ListCommitment` (identical construction to blobs', pinned cross-repo vectors); **stale root → fail closed** | forge tests: register/rotate; forged update refused; root verifies against the blobs vector; epoch rules; root older than `maxAge` → check `false` |
+| P-2 | **the condition and the shared wrapper** — `PpoiListCondition` (non-inclusion only) + `PpoiFundsWrapper` (`send`/`approve`/`escrow`/`escrowOnBehalf`), **one deployment shared across contracts**, check logic in the wrapper, escrow delegated after the check, check-before-move, `AuthToken` signature path | forge tests: pass on a clear subject; refuse on a denied one and leave funds untouched; `escrow` opens a list-gated escrow on the vault; `escrowOnBehalf` returns the id opened in the target's escrow space; two different contracts routed through the *same* wrapper share one policy; missing/stale list → fail closed; forged non-inclusion witness refused |
 
 ---
 
-## 9. Decisions taken in v2 and remaining risks
+## 10. Decisions taken in v2/v3 and remaining risks
 
 **Decided (review, 2026-12-28):**
 
-- *PPOI pass for public transfers = a list non-inclusion proof* — the subject and
-  the proof are public data, so there is no hidden mode and no attestation route.
-  One commitment, one proof shape.
-- *A stale list root fails closed* — a `maxAge` per gate; over it the check is
-  `false`; the escrow `refund` path is not list-gated so funds are not stuck.
-- *`mythos` migrates to the escrow protocol entirely* — the escrow state moves to
-  the shared vault; no aliases, no adapter, no second escrow.
-- *PPOI is a wrapper too* — a shared `PpoiFundsWrapper` that encapsulates the gate
-  logic and delegates the escrow after the check; the wrapped contract uses the
-  gate system to decide which senders are admitted; one wrapper serves many
-  contracts.
+- *PPOI pass for public transfers = a list non-inclusion proof* — public data, no
+  hidden mode, no attestation route.
+- *A stale list root fails closed* — a `maxAge`; over it the check is `false`;
+  `refund` is not list-gated so funds are not stuck.
+- *`mythos` migrates to the escrow protocol entirely* — escrow state moves to the
+  shared vault; no aliases, no adapter, no second escrow.
+- *PPOI is a wrapper* — shared `PpoiFundsWrapper` that encapsulates the check
+  logic and delegates the escrow after the check.
+- *The gate system is removed* — no registry, no hook, no gate ids. Gating is
+  **wrapped escrows** (composition) + **optional sender allowlists**; wrappers
+  are the allowlisted entries when they are the only legal path.
+- *Everything migrates* — mythos, `attest`'s `LeanProofRegistry`, `markets`'
+  `Resolver` stake escrow; no adapter left on a private escrow.
 
 **Still open:**
 
-- **Which list keys are required, and `any` vs `all`.** A gate configures
+- **Which list keys are required, and `any` vs `all`.** A wrapper configures
   `(listKey[], any|all)`; the default should be **all** required lists must pass,
-  and an empty list set must be an explicit `NullGate`, never an accidental pass.
-- **`maxAge` default.** The registry carries `updatedAt`; the plan leaves the
-  default to deploy config. Open: a per-list `maxAge` (a sanctions list wants
-  hours; a slow provider's list wants days) vs one global value.
-- **Do the adopters keep their own escrow?** v1 keeps them and adds the gate;
-  a later, separate repin to `IEscrow`/`EscrowVault` would unify balances — out
-  of scope here (avoids a storage rewrite on three live systems). Mythos is the
-  exception: it migrates now (E-2).
+  and an empty list set must be an explicit no-check wrapper, never an accidental
+  pass.
+- **`maxAge` default.** Per-list `maxAge` vs one global value (a sanctions list
+  wants hours; a slow provider's list wants days).
+- **Allowlist representation.** `address[]` (small) vs a committed root
+  (`verifyOpening` membership, large) — the plan allows both; the default for a
+  wrapper-only entry is a one-entry list.
+- **Resolver's per-voter keying** — `keccak256(roundId, voter)` is a 2-D key;
+  the vault's id is `bytes32`, so the migration composes the two (fine), but the
+  `escrowOf` view must keep its ABI.
 - **Cost of non-inclusion.** A Merkle non-inclusion opening is `O(log n)` sha256
-  hashes; the list size is bounded by the provider's dataset (a sanctions list is
-  thousands of entries → ~12–15 hashes). Fine for a per-action check; a batched
-  path is additive if a list grows large.
+  hashes; bounded by the provider's dataset (a sanctions list is thousands of
+  entries → ~12–15 hashes). Fine per action; a batched path is additive.
