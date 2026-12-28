@@ -14,7 +14,21 @@ repo tracks only the shared plan, docs, and cross-repo scripts.
 | [`markets`](https://github.com/mythdao-gh/markets) | Prediction markets contracts and site |
 | [`fakeable`](https://github.com/mythdao-gh/fakeable) | `FakeableERC20` base token and factory |
 | [`floret`](https://github.com/mythdao-gh/floret) | Modular object-capability wallet (SES modules, txtx, MV3 + linked hosts) |
-| [`eth-utils`](https://github.com/mythdao-gh/eth-utils) | Shared utilities: `contract-api`, flow encoding, batchcalls, launch, guard, private-rail |
+| [`governance`](https://github.com/mythdao-gh/governance) | MultiBeacon, GovernedProxy, governance structures, `AuthVote`, `Committee`, `GovernanceExecutor`, `readGovernedProxy` |
+| [`contract-api`](https://github.com/mythdao-gh/contract-api) | `@mythdao/contract-api` — interaction contexts, counterfactual CREATE2, RAILGUN host plumbing, auth envelopes |
+| [`encoding`](https://github.com/mythdao-gh/encoding) | `@mythdao/flow-encoding` — GKE1 typed-data flow encoding |
+| [`flow`](https://github.com/mythdao-gh/flow) | `FlowDeflator` / `SteelFlowExecutor` (GKE1-I flows) |
+| [`guard`](https://github.com/mythdao-gh/guard) | `CompartmentGuard` (hydra compartment guard) |
+| [`attest`](https://github.com/mythdao-gh/attest) | `AttestationHub` + attestation verifiers + `batchDigest` |
+| [`auth`](https://github.com/mythdao-gh/auth) | `AuthCore` / `AuthToken` (EIP-712 + EIP-3009-shaped authorizations) |
+| [`wots`](https://github.com/mythdao-gh/wots) | WOTS+C one-time signatures (verifier, linkable, account, factories) |
+| [`account`](https://github.com/mythdao-gh/account) | Account shell: pluggable Frames/4337 backends, ERC-7579 modules |
+| [`batchcalls`](https://github.com/mythdao-gh/batchcalls) | Schema-driven typed batch-call generator (Rust/JS/Solidity) |
+| [`launch`](https://github.com/mythdao-gh/launch) | `@mythdao/launch` — signer-driven deployment pipeline |
+| [`private-rail`](https://github.com/mythdao-gh/private-rail) | RAILGUN sidecar for non-TS consumers |
+| [`railgun-vendor`](https://github.com/mythdao-gh/railgun-vendor) | Vendored RAILGUN dependency chain (trustPolicy-clean) |
+| [`extbuild`](https://github.com/mythdao-gh/extbuild) | `@mythdao/ext-build` — MV3 extension build/zip helper |
+| [`messaging`](https://github.com/mythdao-gh/messaging) | Group messaging: interface, on-chain + native transports, proofs |
 
 - **[MASTER-PLAN.md](./MASTER-PLAN.md)** — the living cross-repo plan.
   Start there.
@@ -24,15 +38,25 @@ repo tracks only the shared plan, docs, and cross-repo scripts.
 ## Dependency model
 
 Each repo is independently clonable. Shared `@mythdao/*` packages are **not**
-consumed by sibling path: they are pinned to a git commit of `eth-utils` and
-fetched remotely.
+consumed by sibling path or by a subdirectory pin: they are pinned to an
+**exact commit of their own repo** and fetched remotely.
 
 ```jsonc
-"@mythdao/contract-api": "github:mythdao-gh/eth-utils#<sha>&path:/contract-api"
+"@mythdao/contract-api": "github:mythdao-gh/contract-api#<40-char-sha>"
 ```
 
-npm cannot fetch a subdirectory of a git repo, so **every consumer uses pnpm**
-and sets two things in its own `pnpm-workspace.yaml`:
+Foundry consumers use a commit-pinned git submodule plus a remapping to
+`lib/<pkg>/src/`:
+
+```toml
+# lib/governance is a submodule pinned to a governance commit
+remappings = ["governance/=lib/governance/src/"]
+```
+
+`eth/utils` is retired (its packages were split with `git filter-repo` into the
+per-package repos above); see [utils/README.md](./utils/README.md).
+
+**Every consumer uses pnpm** and sets two things in its own `pnpm-workspace.yaml`:
 
 ```yaml
 blockExoticSubdeps: false   # allow the git-hosted subdependency
@@ -41,8 +65,9 @@ allowBuilds:                # native deps that need postinstall
   # ...
 ```
 
-`eth-utils` ships `contract-api/dist`, so a pinned consumer needs no build step.
-To bump a package, update the SHA in the consumer's `package.json` and reinstall.
+`contract-api` and `messaging` ship `dist`, so a pinned consumer needs no build
+step. To bump a package, update the full 40-char SHA in the consumer's
+`package.json` (or the submodule commit) and reinstall.
 
 ### Repos that are fully standalone
 
