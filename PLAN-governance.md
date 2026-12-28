@@ -330,6 +330,27 @@ interface IGovernanceStructure {
   `setImplementation`), a `Committee` (weighted signed tx), or an
   `IAuthorityModule` adapter — and may be a plain account only during
   bootstrap, with the handover to a governance object as its own deploy intent.
+  **Exception (normative, SPEC):** over an **authorization-critical** core
+  (a verifier — anything whose swap would let a proof or signature be
+  accepted), the authority must **never** be an EOA, not even during bootstrap
+  — an EOA there is the backdoor the §4.3(1) rule exists to prevent. Such a
+  core is either not wrapped, gets a `NullStructure`, or a
+  `MAYO`/authority-predicate structure (never a key).
+- **The beacon structure and the core authority are different objects.** The
+  structure gates `setImplementation`/`setStructure` (code upgrades); the
+  core's `authority` gates in-core **config** (e.g. `BatchHard.setVerifier`).
+  A deployment may use a `FutarchyStructure` on the beacon and a separate
+  authority (an `AuthorityStructure`-backed object) for config — do not force
+  both through one structure.
+- **`setStructure` is gated by the current structure of that id**
+  (`structureOf(id).canSetStructure`), not the default. An id whose structure
+  is `NullStructure` is therefore **permanently frozen** — that is the point:
+  a contract whose governance says "never upgradeable" cannot be re-governed.
+  Changing a per-id override requires the override's own structure to allow it.
+- **id 0 is the default.** `implementation()` (no-arg, IBeacon compat) returns
+  the id-0 implementation; a single-contract set uses id 0 (e.g.
+  `steel.BatchHard` = id 0). A `GovernedProxy` stores its id and resolves
+  `beacon.implementation(id)`.
 
 ### 4.3 The core rules (normative for every repo)
 
@@ -388,7 +409,8 @@ beacon type).
   an impl-swap surface (and, for a verifier, a signature backdoor).
 - **Per-user smart accounts** (`utils/account` shell + `AccountProxy`, WOTS+C
   accounts, `sphinc-wallet` wallets, `autolift` Cells, mpmq's
-  `MayoAccount`/`Mayo4337Account`/`MayoSafeSigner`): the account's upgrade
+  `MayoAccount`/`Mayo4337Account`/`MayoSafeSigner` + their `MayoAuthorization`
+  base): the account's upgrade
   choice is the *user's*, not governance. Their shared **beacons** (e.g.
   `sphinc-wallet`'s `WalletProvider`, `Store`-as-Cell-beacon) are governance
   surfaces and do become a `MultiBeacon`.
@@ -425,10 +447,10 @@ Each row is a PR in that repo; the shared package lands first (§8, G-1).
 | `eth/utils/flow` | `FlowDeflator`, `SteelFlowExecutor` | ctor args | cores + `MultiBeacon` (one set); ctor args → initialize |
 | `eth/utils/guard` | `CompartmentGuard` | ctor `admin` | core + `MultiBeacon`; `admin` → authority (`repair`/`registerModule`) |
 | `eth-utils` deploy | `Batcher` | plain | **exempt** (utility) |
-| steel-restole | `BatchHard`, `BatchHardFactory`, verifiers, `LightClientAnchor` | UUPS + inline proxy + immutable factory | `BatchHard` core + `MultiBeacon` (structure = futarchy/committee); factory `create` deploys `GovernedProxy`; **5 per-instance immutables → initialize storage** (imageId/receipts, policy/callProof, optimismPortal); `CallProofVerifier`/`DirectVerifier`/`ZkVerifier` cores on the same or a sibling `MultiBeacon` (a set: `BatchHard` + its verifiers upgrade together); `LightClientAnchor` core + `MultiBeacon` (or plain if no governance); **not wrapped**: `Steel.sol` libs, `BatchHardFactory` (stateless deployer), abstract `OpSteel`, `CallProofDirect` (no state/config) |
+| steel-restole | `BatchHard` only | UUPS + inline proxy + immutable factory | **`BatchHard`** core + `MultiBeacon` (one id `steel.BatchHard` = id 0, structure futarchy/committee); `BatchHardFactory.create` deploys `GovernedProxy`; `setVerifier` moves from `onlyOwner` to the core's `authority` (a config action — **separate** object from the beacon structure); **not wrapped** (immutable by design — nothing to govern): `CallProofVerifier` (receipts + imageId, no `next` param; swapping it would be a receipt-acceptance backdoor), `DirectVerifier`/`ZkVerifier` (immutable policy/callProof), `CallProofDirect` (no state/config), `LightClientAnchor` (ownerless protocol: `seed` permissionless-once + receipt-gated `advance`, no settable parameter), `Steel.sol` libs, `BatchHardFactory` (stateless deployer), abstract `OpSteel` |
 | prawna | `PrawnaGateway`, `BlobGate`, `BlobGit`, `BlobGitVerifier` | hand-rolled UUPS + owner; `owner` on `BlobGate`; no owner on BlobGit | **gateway address must be preserved** (CREATE2 pieces, BlobGit domain, loader `version`). The shim must be **a new implementation installed in the existing `IMPLEMENTATION_SLOT` via the current UUPS `upgradeTo`** (not new proxy bytecode): the old logic gates the transition, then a `MultiBeacon` (id `Gateway`) owns upgrades and the old slot is cleared (never two upgrade authorities); the core must **bump `version` on beacon upgrade** (the loader's mid-session detection). `BlobGate` core + `MultiBeacon` (**new address — plain, no slot**; a re-point: messaging `GroupRegistry.gateOf`, corelay's adapter config, `@prawna/loader` preflight, `@prawna/repost`; the four selectors stay valid while the ABI does); `BlobGit` → **not wrapped** (no governance surface: its per-repo owner is an auth domain, not governance; a structure that could swap it is a backdoor, and a new address is a **new repo world** — repoIds `keccak256(owner, name)` survive at the old contract but no signer can authorise under the new EIP-712 domain; plain = no address move, no reset); `BlobGitVerifier` → **not wrapped** (stateless, per-chain immutables); ChunkLib pieces stay plain data |
 | corelay | `StreamRegistry`, `PaymentGate` | no owner / immutable `_owner` + ctor-set `price = 0.001 ether` | `StreamRegistry` → **not wrapped** (no governance surface: no owner, no ctor, no config); `PaymentGate` core + `GovernedProxy` on a `MultiBeacon` (id `PaymentGate`, structure = futarchy/committee): `_owner` immutable **must move to storage/authority** (an immutable in a core is the core's deployer, not governance) and the constructor-set `price = 0.001 ether` **must be an initializer call batched atomically** with the proxy (a missed init = price 0 = free grants); storage slots 0-2 → ERC-7201; **bind beacon id + implementation + version into gate cache keys and proof inputs** (a structure-approved upgrade must invalidate live cached grants; `policyEpoch` only gates denials) — **landed early by corelay `0030af4`**: `Gate::version()` reads the EIP-1967 beacon slot → `implementation()` (plain gate ⇒ `None`), `GateCache::note_version` evicts every cached decision for the gate on a change, persisted in `StoredCache.gate_versions`, anvil fixture `BeaconGateFixture` + tests; the proof-input half is the package SPEC's (`SPEC.md` in G-1); `PaymentGate` address load-bearing (signed `corelay.stream-binding.v2` announcement + paid grants at the gate address) — preserve via UUPS-slot shim or explicit new world; `StreamRegistry` address is not signed (re-submit the record) |
-| mpmq | verifiers, accounts/signers | plain, all immutables | **all mpmq contracts not wrapped** (no governance surface — §4.3(1)): wallets are per-user (§4 — `MayoAccount`, `Mayo4337Account`, `MayoSafeSigner`, `MayoAuthorization`), verifiers are stateless proofs (wrapping would move the proven runtime bytes behind `beacon.implementation()` — the address→semantics link weakens — and turn compile-time `bool mayo5` parameter sets into storage); `MayoPrivateSigner`/`MayoNaysayer` excluded outright. If a stateful verifier ever needs governance, only `MayoStoredVerifier` / `MayoChunkedVerifier` with a `MultiBeacon` + ERC-7201 + atomic init + layout test |
+| mpmq | verifiers, accounts/signers | plain, all immutables | **all mpmq contracts not wrapped** (no governance surface — §4.3(1)): wallets are per-user (§4 — `MayoAccount`, `Mayo4337Account`, `MayoSafeSigner`, `MayoAuthorization`), verifiers are stateless proofs (wrapping would move the proven runtime bytes behind `beacon.implementation()` — the address→semantics link weakens — and turn compile-time `bool mayo5` parameter sets into storage); `MayoPrivateSigner`/`MayoNaysayer` excluded outright. If a stateful verifier ever needs governance, only `MayoStoredVerifier` / `MayoChunkedVerifier` with a `MultiBeacon` + ERC-7201 + atomic init + layout test — and for `MayoChunkedVerifier` **bind the beacon id + implementation into the session anchor** (`sessionId` includes `address(this)`; the accumulator is in proxy storage and a mid-session upgrade would change its meaning while the anchor still looks valid), like corelay's gate cache; `MayoStoredVerifier`'s cache is a pure memo (upgrade-safe) |
 | mythos | `MythosCore`, `MythosDecider`, peripherals | `admin` + immutables; `code[]` carriers | cores + `MultiBeacon` (a set: `MythosCore` + `MythosDecider` + peripherals); immutables → initialize; `admin` → authority (an `admin`-shaped gate or `isAuthorized`); **not wrapped**: `MythosInterp`, `MythosGas`, the `extcodecopy` carriers **and their delegatecall impls** (`LiquidityImplB0/B1`), and the admin-registered handlers (`EvmHandler`/`WarpHandler`/`ZkHandler` — migration = `setHandler`, not a beacon) |
 | gkgoat-worker | `CreativeGate`, `ModelManager`, `ModelWallet` | UUPS + `AccessControl` `owners[]`; custom CREATE2 | cores (roles stay for config) + `MultiBeacon` (a set: `CreativeGate` + `ModelManager`; structure = futarchy/committee); `ModelWallet` beacon-aware `predictWallet` + versioned salt (pre-funded counterfactuals keep their address); **CreativeGate's address must be preserved** (risc0 guest journals bind `gate`) — in-place shim through the existing UUPS slot like prawna, or explicit migrate+reconfig; **not wrapped**: `ShimSafeFactory`, `Shim` (dual-sig admins, no proxy), `DelegatedX402Payer` (one-shot per policy); `ModelWallet` stays a leaf (no governance); browser artifacts resolve `beacon.implementation(id)` |
 | blobvernance | `DataRegistry`, `AttestationHub`, `LeanProofRegistry` | ctor owner / dead owner; **no `transferOwnership` anywhere** | cores + `MultiBeacon` (a set: `DataRegistry` + `AttestationHub` + `LeanProofRegistry`; structure = futarchy/committee; the bootstrap authority is an initialize param — the lack of a handoff function is moot once `owner` is gone); `publish` **must stay directly callable** (reads `blobhash(i)` from the publishing tx — a relayer/committee envelope would read 0); `setScheme` is a live semantic upgrade over all records of that scheme (freeze `isBlobAnchored` into the record at publish if wanted); drop the dead `LeanProofRegistry.owner`; **not wrapped**: `KzgBlobScheme`/`MerkleCommitment`/`BlobLib` (stateless), `FutarchyFactory` (plain ctor factory) |
@@ -486,6 +508,20 @@ idle 27h). Summary of each reply and what it changes in the plan:
   immutables only **5 are per-instance config** (imageId/receipts,
   policy/callProof, optimismPortal); `BatchHardFactory.implementation` stays
   immutable.
+  Re-read of 2794f47 (same day): **correction** — `CallProofVerifier` is
+  immutable-by-design (receipts + imageId, no `next` param; swapping it would be
+  a receipt-acceptance backdoor), same for `DirectVerifier`/`ZkVerifier`
+  (immutable policy/callProof) and `LightClientAnchor` (ownerless protocol:
+  `seed` permissionless-once + receipt-gated `advance`) ⇒ **the only governable
+  contract is `BatchHard`** (§5 row rewritten: everything else not wrapped).
+  `BatchHard.setVerifier` moves from `onlyOwner` to the core's `authority` (a
+  config action) — and **the core's authority and the beacon's structure are
+  different objects** (FutarchyStructure on the beacon, the authority for
+  `setVerifier`), now a §4.2 rule. OQ-6: one beacon, one id (`steel.BatchHard`).
+  OQ-7: no per-id override; but `setStructure(id, …)` must be gated by the
+  **current** `structureOf(id)` (not the default) so a `NullStructure` override
+  is permanently frozen — now a §4.2 rule; and id 0 is the IBeacon-compat
+  default (§4.2).
 - **prawna (t-596f)**: `PrawnaGateway` + `PrawnaProxy` hand-rolled UUPS (owner
   slot 0, `version` bump read by the loader); `BlobGate` `owner`; `BlobGit` /
   `BlobGitVerifier` no owner, immutables. **Main blocker: the gateway address
@@ -568,6 +604,18 @@ idle 27h). Summary of each reply and what it changes in the plan:
   binds the account identity, and `safe`/`entryPoint` are pinned. Only
   `MayoStoredVerifier`/`MayoChunkedVerifier` (real storage) could defensibly be
   a `GovernedProxy` (NullStructure) + ERC-7201 + atomic init later.
+  Re-read of 2794f47 (same day): no breakage; `MayoAuthorization` added to the
+  §4.4 per-user list; asks that the §4.2 owner rules say an
+  **authorization-critical core's authority must never be an EOA, not even at
+  bootstrap** (written in as a normative exception + the MAYO/authority-predicate
+  structure as the only safe governance object there); notes that a
+  `MayoChunkedVerifier` proxy needs the beacon id + implementation bound into
+  the **session anchor** (the accumulator lives in proxy storage; a mid-session
+  upgrade would change its meaning while the anchor still looks valid) — added
+  to §5; `MayoStoredVerifier`'s cache is a pure memo (upgrade-safe). OQ-6: per
+  project ids fine, two ids if the stateful verifiers ever move (different
+  layouts/cadences); OQ-7: none — nothing on a beacon; if that changes, an
+  AuthorityStructure (MAYO-authorized predicate) is the only structure wanted.
 - **mythos (t-7e8e)**: `MythosCore.admin`, `MythosDecider.admin` (no
   transfer), `setHandler` as the actual upgrade surface; handlers/peripherals
   immutables; `code[]` carriers read via `extcodecopy` (address20‖selector4)
