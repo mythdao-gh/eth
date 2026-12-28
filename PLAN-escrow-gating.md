@@ -1,27 +1,25 @@
 # PLAN: common escrow, a PPOI list condition, and escrow wrappers
 
-Status: **DRAFT v7 for review** · 2026-12-28 · scope: new package `eth/escrow`
+Status: **DRAFT v8 for review** · 2026-12-28 · scope: new package `eth/escrow`
 (`mythdao-gh/escrow`) + a full `mythos` migration (gas **and** liquidity) +
 every adapter migrated
 
-v7 (this revision) makes two changes:
+v8 (this revision) drops the term derivation:
 
-1. **A migration's source id is a commitment over the destination**, not the
-   destination's own id: `keccak256(target, dstId, terms, beneficiary, amount)`.
-   The destination escrow id stays `dstId = keccak256(data)`.
-2. **A wrapper is an escrow itself.** There is no "switch on kind" and no PPOI
-   enshrined in a wrapper system: `PpoiListCondition` is one `IEscrowCondition`
-   attached to an ordinary escrow's terms, and a wrapper contract is just an
-   escrow whose condition is the PPOI check. Its ids use the same commitment
-   (`keccak256(target, dstId, terms, beneficiary, …)`), and it holds its own
-   funds in its own slot like any other escrow.
+**Terms are passed to the destination as a parameter** — the destination contract
+does not decode them out of a payload. `migrate` takes `(target, terms,
+beneficiary, data, …)` and hands `terms` straight to `target.open(dstId, terms,
+beneficiary, amount)`; `data` is only the destination's opaque payload (what the
+destination commits to), and `dstId = keccak256(data)`.
 
-v6's decisions still hold: the destination escrow id is `keccak256(data)` and the
-move supplies `data`. v5's: **escrow is the method for the liquidity pool's
-moves**; `migrate` targets any `IEscrow`. v4's: **each contract holds its own
-escrow**. v2's: PPOI is a **list non-inclusion proof over public data**; a
-**stale list root fails closed**; the gate system is replaced by escrow
-conditions + **optional sender allowlists**.
+v7's decisions still hold: a migration's **source** id is
+`keccak256(target, dstId, terms, beneficiary, amount)`; a **wrapper is an escrow
+itself** (no kind switch, PPOI not enshrined). v6: the destination escrow id is
+`keccak256(data)` and the move supplies `data`. v5: **escrow is the method for
+the liquidity pool's moves**; `migrate` targets any `IEscrow`. v4: **each
+contract holds its own escrow**. v2: PPOI is a **list non-inclusion proof over
+public data**; a **stale list root fails closed**; gating is escrow conditions +
+**optional sender allowlists**.
 
 ---
 
@@ -207,12 +205,13 @@ Design points:
   (`keccak256(utf8("<repo>.<Contract>"))`) and `attest` statement ids. A mythos
   peripheral's gas escrow id is `bytes32(uint256(uint160(peripheral)))`; a task's
   is the `taskId`; a stake's is `keccak256(abi.encode(roundId, voter))`. **Where
-  a move carries a payload describing the destination, the id is
+  a move carries a payload for the destination, the destination id is
   `keccak256(data)` and the move supplies `data` as well as the id** (v6), and a
   migration's **source** id is `keccak256(target, dstId, terms, beneficiary,
-  amount)` (v7) — the liquidity `migrate` and any escrow wrapper both use this, so
-  a destination escrow cannot be named by an id that does not match the payload
-  that opened it, and the source id commits to the whole destination.
+  amount)` (v7). `data` is **opaque** — the terms are passed as an explicit
+  `EscrowTerms` parameter, not derived from `data` (v8) — so a destination escrow
+  cannot be named by an id that does not match the payload that opened it, and
+  the source id commits to the whole destination.
 - **`spender` + `partial` are a separate role from `payee`** — the *meter* case
   (engine draws per block; settlement sends drawn → `gasRecipient`, remainder →
   payer) shares the seam with a *hold* (all-or-nothing at a deadline).
@@ -301,27 +300,39 @@ needs to be a liquidity instance.
 destination escrow id is `dstId = keccak256(data)` (§2.1 rule). So the source id
 commits to the whole destination description (which contract, which destination
 escrow, what terms, who benefits, how much), while the destination id commits to
-the destination's own payload:
+the destination's own payload (the opaque `data`).
+
+**Terms are passed to the destination as a parameter (v8).** The destination
+contract does **not** decode the terms out of anything: `terms` is an explicit
+`EscrowTerms` argument handed straight to `target.open`. `data` is the
+destination's opaque payload and *only* that — it is what `dstId` commits to.
 
 ```solidity
 // liquidity: migrate a position into ANY escrow contract
-// (sketch — the existing entry point keeps its args and gains the destination terms)
-function migrate(address token, uint256 shares, IEscrow target, bytes calldata data, ...) external
+// (sketch — the existing entry point keeps its args and gains the destination params)
+function migrate(
+    address token, uint256 shares,
+    IEscrow target,
+    EscrowTerms calldata terms,   // passed through as-is (v8)
+    address beneficiary,          // passed through as-is (v8)
+    bytes calldata data,          // opaque; only dstId = keccak256(data) commits to it
+    ...
+) external
 //  amount  = shares * reserve / totalShares              (the ledger's redemption)
 //  dstId   = keccak256(data)                              (the destination escrow id)
-//  terms, beneficiary = decode(data)                      (the destination's own description)
 //  srcId   = keccak256(target, dstId, terms, beneficiary, amount)   (the VM/ledger source id)
-//  target.open(dstId, terms, beneficiary, amount)         (a plain escrow)
-//  or a PPOI-conditioned escrow; every escrow answers IEscrow, the same commitment
+//  target.open(dstId, terms, beneficiary, amount)         (a plain escrow; terms as given)
 ```
 
-`data` is the destination's own description — it encodes the terms the
-destination wants (`payee`, `condition`, `deadline`, `partial`, `spender`) and
-the destination beneficiary. Neither id is chosen by the caller: `dstId` is the
-commitment to `data`, and `srcId` commits to `(target, dstId, terms, beneficiary,
-amount)`, so the same destination description always names the same escrows and
-two different descriptions can never collide onto one. `migrate` computes both,
-passes `data`/`dstId`/terms to the destination, and records `srcId` (the VM's
+`data` is opaque to the escrow protocol: it is the destination's own payload and
+nothing derives terms from it. `terms` and `beneficiary` are passed as parameters
+and handed to the destination unchanged, so a foreign destination's own
+conventions (what a term means for it) never need to be modelled by the source.
+Neither id is chosen by the caller: `dstId` is the commitment to `data`, and
+`srcId` commits to `(target, dstId, terms, beneficiary, amount)`, so the same
+destination description always names the same escrows and two different
+descriptions can never collide onto one. `migrate` computes both, passes
+`dstId`/`terms`/`beneficiary` to the destination, and records `srcId` (the VM's
 source of truth) on the source side.
 
 **Unchanged for the depositor**: the entry points (`deposit`, `withdraw`,
@@ -419,7 +430,7 @@ payer ──► escrow.open(id, terms{…, condition: PpoiListCondition}, payer,
 | --- | --- |
 | "send to X only if PPOI passes, else return" | `terms = {token, payee: X, condition: PpoiListCondition, deadline, partial: false, spender: 0}`; `settle(id, proof)` pays `X` on a pass and refunds the payer on a fail |
 | "approve X only if PPOI passes, else return" | the same escrow with the approval as the settle effect (the payee/spender is the approval target) |
-| "escrow into another contract only if PPOI passes" | the destination's escrow carries the condition in its own terms — a migration's `srcId` commits to the destination (`keccak256(target, dstId, terms, beneficiary, amount)`), and the destination escrow settles by the same condition |
+| "escrow into another contract only if PPOI passes" | the destination's escrow carries the condition in its own terms — the migration passes `terms` to the destination as a parameter (v8) and its `srcId` commits to the destination (`keccak256(target, dstId, terms, beneficiary, amount)`); the destination escrow settles by the same condition |
 | "shared across contracts" | one `PpoiListCondition` (or one `PpoiEscrow`) deployment attached by many; the downstream contract's only knowledge is the allowlist entry (its address) or the escrow id |
 
 Properties:
@@ -478,7 +489,7 @@ the conditions, and the conformance suite.
 | consumer | escrow id | how it migrates |
 | --- | --- | --- |
 | `mythos` (`MythosCore` gas escrow) | `bytes32(uint256(uint160(peripheral)))` | **full migration**: escrow state leaves `MythosCore`'s `Layout` for the core's own escrow slot (§2.1 table); `escrowBudget`/`chargeGas`/`settleGas`/views become forwarders to `EscrowCore.open`/`draw`/`settle`/`escrowState`; `MythosLibrary` and peripherals unchanged; `escrowStateOf` added |
-| `mythos` (liquidity pool) | per-pool (`token`), per-user share claim; migration source id `keccak256(target, dstId, terms, beneficiary, amount)`, destination id `keccak256(data)` | **escrow is the method** (§2.4): `deposit` = **open**, `withdraw` = **settle**, `migrate` = **settle the source escrow and open a destination escrow in any `IEscrow`** (not only another liquidity instance); the transparent ledger supplies the amount, the escrow the transition; the peripheral's own slot (`mythdao.escrow.mythos.liquidity.v1`); sender allowlist on `deposit` (a PPOI-conditioned escrow can be the only legal depositor) |
+| `mythos` (liquidity pool) | per-pool (`token`), per-user share claim; migration source id `keccak256(target, dstId, terms, beneficiary, amount)`, destination id `keccak256(data)` (terms passed as a parameter, not derived) | **escrow is the method** (§2.4): `deposit` = **open**, `withdraw` = **settle**, `migrate` = **settle the source escrow and open a destination escrow in any `IEscrow`** (not only another liquidity instance); the transparent ledger supplies the amount, the escrow the transition; the peripheral's own slot (`mythdao.escrow.mythos.liquidity.v1`); sender allowlist on `deposit` (a PPOI-conditioned escrow can be the only legal depositor) |
 | `attest` (`LeanProofRegistry`) | the `taskId` | `openTask` → `EscrowCore.open(taskId, {token: 0, payee: author, condition: the existing attestation condition, deadline, partial: false, spender: 0}, msg.sender, msg.value)`; `claim` → `settle(taskId, proof)`; `refund` → `refund(taskId)`; `taskOf` reads `escrowState` |
 | `markets` (`Resolver` stake escrow) | `keccak256(abi.encode(roundId, voter))` | `vote` → `open(id, {token: stakeToken, payee: voter, condition: 0, deadline: roundEnd, partial: false, spender: 0}, voter, stake)`; `claimTo` → `settle(id, "")`; `escrowOf` reads the state |
 | `escrow` itself | — | ships `IEscrow`, `EscrowCore`, `IEscrowCondition`, `SenderPolicy`, the conformance suite, and the PPOI pieces — **no vault** |
@@ -564,7 +575,7 @@ embedder — there is no reference deployment to point it at.
 | --- | --- | --- |
 | E-0 | **`eth/escrow` package skeleton** — `IEscrow`, `EscrowCore` (embeddable, per-embedder slot), `IEscrowCondition`, `EscrowTerms`, `EscrowState`, `SenderPolicy`, native+ERC-20, partial draw/settle/refund, sender allowlist enforcement, authority seam, `SPEC-escrow-gating.md` | forge tests: open/refund; open/settle-with-condition; partial-draw accounting; deadline; native vs ERC-20 parity; unknown/duplicate ids; reverting condition → refund not block; enforced allowlist admits only listed senders, unset enforced allowlist admits nobody; per-embedder slot pin; the conformance suite green against a mock embedder |
 | E-1 | **mythos gas migration** — escrow state leaves `MythosCore` for the core's own escrow slot; `escrowBudget`/`chargeGas`/`settleGas`/views become forwarders; `escrowStateOf`; `MythosLibrary` and peripherals unchanged | mythos commit; no escrow fields in `MythosCore`'s layout; conformance suite + mythos's existing 68 forge tests green against the wired core; no second escrow remains |
-| E-2 | **mythos liquidity migration** — escrow is the method for the pool: `deposit` opens, `withdraw` settles, `migrate` settles the source and opens a destination in **any `IEscrow`**; destination id `keccak256(data)`, **source id `keccak256(target, dstId, terms, beneficiary, amount)`**; the ledger supplies the amount; sender allowlist enforced in `deposit` | mythos commit; `deposit` refuses a non-allowlisted sender when enforced; a migration into a *non-liquidity* `IEscrow` lands and its shares/amount are right; both ids are the commitment and a mismatched id is impossible; custody ≥ reserve, shares sum, release ≤ reserve asserted; existing liquidity tests green |
+| E-2 | **mythos liquidity migration** — escrow is the method for the pool: `deposit` opens, `withdraw` settles, `migrate` settles the source and opens a destination in **any `IEscrow`**; terms and beneficiary passed as parameters, `data` opaque, destination id `keccak256(data)`, **source id `keccak256(target, dstId, terms, beneficiary, amount)`**; the ledger supplies the amount; sender allowlist enforced in `deposit` | mythos commit; `deposit` refuses a non-allowlisted sender when enforced; a migration into a *non-liquidity* `IEscrow` lands and its shares/amount are right; both ids are the commitment and a mismatched id is impossible; custody ≥ reserve, shares sum, release ≤ reserve asserted; existing liquidity tests green |
 | E-3 | **attest + markets migration** — `LeanProofRegistry` task escrow and `Resolver` stake escrow each to their own slot (their checks become escrow conditions; `claim`/`refund`/`vote`/`claimTo` become forwarders) | both repos' suites green; conformance suite green for both; `taskOf`/`escrowOf` read their own state |
 | P-1 | **`PpoiListRegistry`** — listKey → root/epoch/provider/updatedAt; provider-signed updates; governance-seam config; `Sha256ListCommitment` (identical construction to blobs', pinned cross-repo vectors); **stale root → fail closed** | forge tests: register/rotate; forged update refused; root verifies against the blobs vector; epoch rules; root older than `maxAge` → check `false` |
 | P-2 | **the condition and the shared PpoiEscrow** — `PpoiListCondition` (non-inclusion only) + `PpoiEscrow` (an ordinary escrow — `open`/`draw`/`settle`/`refund`, no kind switch, PPOI not in the protocol), **one deployment shared across contracts**, check logic in the condition, ids `keccak256(target, dstId, terms, beneficiary, …)`, `AuthToken` signature path | forge tests: pass on a clear subject; refuse on a denied one and leave funds untouched; settle-to-payee on a pass and refund on a fail; the same commitment names the same escrow and a different payload does not; two different contracts routed through the *same* PpoiEscrow share one policy; missing/stale list → fail closed; forged non-inclusion witness refused |
@@ -605,6 +616,9 @@ embedder — there is no reference deployment to point it at.
   `keccak256(data)`.
 - *A wrapper is an escrow itself* (v7) — no kind switch; `PpoiListCondition` on an
   ordinary escrow; ids use the same commitment; it holds its own funds.
+- *Terms are passed, not derived* (v8) — the destination contract takes `terms`
+  (and `beneficiary`) as parameters; `data` is opaque and only `dstId =
+  keccak256(data)` commits to it.
 
 **Still open:**
 
@@ -617,11 +631,11 @@ embedder — there is no reference deployment to point it at.
   (`verifyOpening` membership, large) — the plan allows both; the default for a
   PPOI-conditioned-escrow entry is a one-entry list.
 - **Migrate's destination terms.** v6 answers *who names the destination id*
-  (`keccak256(data)`) and v7 *what the source id commits to*
-  (`keccak256(target, dstId, terms, beneficiary, amount)`). Still open: what
-  `EscrowTerms` the destination derives from `data` when it is a
-  foreign contract with its own defaults, and that a `condition` the destination
-  attaches (e.g. a PPOI condition) must not break the migration's settle.
+  (`keccak256(data)`), v7 *what the source id commits to*
+  (`keccak256(target, dstId, terms, beneficiary, amount)`), and v8 *where the
+  terms come from* (passed as a parameter — the destination derives nothing).
+  Still open: that a `condition` the destination attaches (e.g. a PPOI condition)
+  must not break the migration's settle.
 - **Pool ledger vs escrow record.** v5 keeps the transparent ledger as the
   *amount* derivation (`shares * reserve / totalShares`) and the escrow as the
   *transition*. Confirm the share claim itself stays a ledger entry (with the
