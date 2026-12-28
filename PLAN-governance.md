@@ -363,12 +363,15 @@ interface IGovernanceStructure {
   generic `BeaconProxy` over a `MultiBeacon` would silently run id 0's core). A
   `GovernedProxy` stores its id and resolves `beacon.implementation(id)`; a
   single-contract set uses id 0 (e.g. `steel.BatchHard` = id 0).
-- **Adding an id is gated too.** `registerCore(id, impl, proof)` (id unset) is
-  gated by the beacon's **default structure's** `canSetStructure` — otherwise
-  adding an id would be an unguarded way to mint a new governable contract
-  under the beacon. A new id starts at the default structure: if the default is
-  `NullStructure` adding an id is a freeze by default; if it is a governance
-  structure, adding an id hands the contract to that governance.
+- **Adding an id is gated too.** `registerCore(id, impl, proof)` is gated by
+  the beacon's **default structure's** `canSetStructure` — otherwise adding an
+  id would be an unguarded way to mint a new governable contract under the
+  beacon. **It reverts if `id` is already set**: registration is one-time, so a
+  second `registerCore(id, …)` can never overwrite an implementation without
+  going through `setImplementation` (the gated update path). A new id starts at
+  the default structure: if the default is `NullStructure` adding an id is a
+  freeze by default; if it is a governance structure, adding an id hands the
+  contract to that governance.
 
 ### 4.3 The core rules (normative for every repo)
 
