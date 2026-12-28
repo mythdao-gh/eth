@@ -1,4 +1,4 @@
-# PLAN: governance — signed votes, elected committees, and beacon-proxy cores
+# PLAN: governance — signed votes, elected committees, and MultiBeacon-governed cores
 
 Status: **plan, awaiting review** · 2026-12-27 · scope: `eth` superproject +
 `eth-utils` (new package) + every repo in the pi-link
@@ -15,12 +15,16 @@ Three changes to the futarchy/governance system, one architecture:
    `Committee` is a weighted signer set (members + weights + threshold) whose
    members sign a tx envelope and a relayer sends it. The futarchy decides the
    roster and the weights (a passed decision calls `setRoster`).
-3. **A governance proxy system.** Every contract that is not a pure utility
-   (like the `Batcher`) is a **beacon proxy** around a **permissionless core**:
-   cores have no owner and no admin in code; the beacon is either
-   **permissionless** (immutable — nobody can ever upgrade) or **permissioned**
-   (owner-gated `upgradeTo`, where the owner is itself a governance object: a
-   futarchy executor or a committee, never a bare key except during bootstrap).
+3. **A governance proxy system.** Any contract that **can have governance**
+   (it has an upgrade surface, config, or an authority) is a proxy around a
+   **permissionless core**; immutable contracts (nothing to govern) are not
+   wrapped at all. One **`MultiBeacon`** can serve a **set** of contracts
+   (several cores share one beacon), and the beacon carries a **governance
+   structure** — a pluggable contract that decides upgrades: **permissionless**
+   (nobody may ever upgrade) is just one structure, alongside owned, committee,
+   futarchy-executor, and authority structures. Structures are per contract id
+   (with a beacon default), so one beacon can accumulate several structures
+   over one contract set.
 
 The move is coordinated across the pi-link: §7 records the inventory replies
 from the other terminals (steel-restole, prawna, corelay, mpmq, mythos,
@@ -70,7 +74,7 @@ gkgoat-worker, blobvernance) and the wave plan for each repo.
 | steel-restole | — | `BatchHard` UUPS (`owner`, `_authorizeUpgrade`) + inline `BatchHardProxy` + `BatchHardFactory` (`immutable implementation`) | 10 `immutable` fields total, but only **5 are per-instance config** that must become storage: imageId/receipts (CallProofVerifier, LightClientAnchor), policy/callProof (Direct/ZkVerifier), optimismPortal (OpSteel, abstract); `BatchHardFactory.implementation` stays an immutable deployer constant |
 | prawna | — | `PrawnaGateway` hand-rolled UUPS (`PrawnaProxy`, owner slot 0, `version` bump on upgrade); `BlobGate` single `owner` | **gateway address** derives CREATE2 piece addresses + `BlobGit` EIP-712 domain; loader watches `version` |
 | corelay | — | `PaymentGate` immutable `_owner`; `StreamRegistry` no owner | gate address is inside the Ed25519-signed binding + gate caches; proofs read views |
-| mpmq | — | none — no proxy, no owner, no initializer | **all immutables** (verifier, keyHash, safe, entryPoint); a permissioned beacon over a verifier is a signature backdoor |
+| mpmq | — | none — no proxy, no owner, no initializer | **all immutables** (verifier, keyHash, safe, entryPoint); nothing to govern ⇒ not wrapped (§4.3(1)) |
 | mythos | — | `MythosCore.admin`, `MythosDecider.admin` (ctor = msg.sender, `setHandler`) | `gasRecipient`/`gasToken`/`core`/`verifier`/`vkeyHash` immutables; `code[]` carriers read by `extcodecopy` (address20‖selector4) |
 | gkgoat-worker | — | `CreativeGate`, `ModelManager` UUPS + `AccessControl` `owners[]` | `ModelWallet` CREATE2 hash includes `creationCode ++ abi.encode(manager)` (counterfactual wallets can be pre-funded); browser/`Upgrades` scripts pin bytecode hashes |
 | blobvernance | — | `DataRegistry` (ctor owner), `AttestationHub` (ctor owner), `LeanProofRegistry` (**dead** owner) | constructor-initialized, no initializers; `DataRegistry.publish` must stay directly callable by the blob tx sender |
@@ -97,18 +101,24 @@ gkgoat-worker, blobvernance) and the wave plan for each repo.
   **futarchy elects** the committee: a passed futarchy decision calls
   `setRoster` (members + weights), and later decisions change membership or
   weights. Every committee action is a signed, sent transaction.
-- **R-3 — A governance proxy system.** Every contract that is not a pure
-  utility is a **beacon proxy** around a **permissionless core**:
-  - **cores** carry no `owner`, no `admin`, no upgrade function: state that
-    was a constructor/immutable becomes initialize-set storage (ERC-7201);
-    config that was owner-gated goes through an injected `authority` (a
-    governance object) or is immutable;
-  - **beacons** are either **permissionless** (`implementation` immutable —
-    nobody can upgrade) or **permissioned** (`upgradeTo` only-owner, where the
-    owner is a futarchy executor, a committee, or an `IAuthorityModule`-shaped
-    governance contract; a bare key only for bootstrap, transferable away);
+- **R-3 — A governance proxy system.** A contract that **can have governance**
+  is a **proxy around a permissionless core**; an immutable contract (nothing
+  to govern) is not wrapped at all.
+  - **cores** carry no `owner`, no `admin`, no upgrade function: state that was
+    a constructor/immutable becomes initialize-set storage (ERC-7201); config
+    that was owner-gated goes through an injected `authority` (a governance
+    object) or is immutable;
+  - **one `MultiBeacon` serves a set of contracts** (ids → cores), so several
+    contracts share one beacon and one governance decision can move the set;
+  - the beacon carries a **governance structure** — a pluggable contract that
+    decides `setImplementation`: **permissionless** (`NullStructure`, nobody may
+    ever upgrade) is just one structure, alongside owned, committee,
+    futarchy-executor, and authority structures; per-id overrides let one beacon
+    carry several structures over its set; a structure change is
+    structure-gated (permissionless can never be left);
   - a proxy's **address is the identity** (it holds the state, the EIP-712
-    domain, the CREATE2-derived helper addresses, the signed bindings).
+    domain, the CREATE2-derived helper addresses, the signed bindings); the
+    beacon + id + implementation are the proof inputs.
 - **R-4 — Coordinated across the pi-link.** One shared package
   (`eth/utils/governance`) + a migration wave per repo; each repo owns its PR,
   its tests, and its deploy config; the pi-link is the transport for the
@@ -178,8 +188,9 @@ struct Proposal {
   reentrancy guard and a per-proposal `executed` flag (the existing
   `FutarchyDecision` execute ordering, extended from one call to N).
 - The executor's own address is the canonical **governance owner** used
-  everywhere else: `OwnedBeacon.owner = executor`, `IAuthorityModule`'s governor
-  = executor, the committee's `elector` = executor.
+  everywhere else: a `FutarchyStructure` on the `MultiBeacon` (owner =
+  executor), `IAuthorityModule`'s governor = executor, the committee's
+  `elector` = executor.
 - A batched proposal is what "sign and send transactions on vote" lands on:
   the vote's signature is consumed on-chain; the decision is the market
   verdict; the pass *sends* `calls` (e.g. `beacon.upgradeTo(newCore)`,
@@ -187,7 +198,7 @@ struct Proposal {
 
 `FutarchyFactory.create(params)` gains the batch: it deploys both Events
 through `EventFactory.createEvent` (unchanged) and the `FutarchyDecision` (now
-a beacon-proxy instance — §4) wired to the `GovernanceExecutor`.
+a `GovernedProxy` instance — §4) wired to the `GovernanceExecutor`.
 
 ---
 
@@ -221,8 +232,12 @@ contract Committee {                       // a proxy instance (§4), core in et
   decision's `calls` contain `committee.setRoster([...], thresholdBps)`. So
   electing a committee, changing a weight, or removing a member are all
   decided by the two conditional markets and executed only on pass.
-- **The committee is a governance owner.** Its address can be:
-  - `OwnedBeacon.owner` (the committee's `execute` calls `beacon.upgradeTo`);
+- **The committee is a governance structure.** Its address can be:
+  - a `CommitteeStructure` on a `MultiBeacon` (members sign the upgrade call
+    the same way they sign any committee tx — `setImplementation(id, next,
+    proof)` where the proof is the members' signature set);
+  - an `OwnedStructure` whose owner is the committee (its `execute` calls
+    `setImplementation`);
   - a `sc` `GovernanceAuthority` governor (an address);
   - a core's injected `authority` (it answers `isAuthorized` for the core's
     config calls, or the committee calls through).
@@ -249,112 +264,145 @@ contract Committee {                       // a proxy instance (§4), core in et
 
 ### 4.1 The shared package — `eth/utils/governance` (`@mythdao/governance`, 0.0.1)
 
-One package, one spec, used by every repo (the `Beacon`/`BeaconProxy` code path
-is the same one every dApp verifies against):
+One package, one spec, used by every repo (the multibeacon/proxy code path is
+the same one every dApp verifies against):
 
 ```
 utils/governance/
-  SPEC.md                    normative: beacon modes, core rules, authority iface, envelopes
-  src/PermissionlessBeacon.sol  IBeacon; implementation set once in the ctor; NO owner; never upgrades
-  src/OwnedBeacon.sol           IBeacon; owner-gated upgradeTo(newImpl); transferOwnership
-  src/BeaconProxy.sol           IBeacon-resolving proxy; ERC-1967 beacon slot + immutable beacon; ctor(beacon, initData)
-  src/BeaconRegistry.sol        optional per-project registry: name => beacon (read-only log for dApps)
-  src/IGovernanceAuthority.sol  isAuthorized(core, caller, selector, data) + feeRecipient (the sc IAuthorityModule shape)
-  src/IGovernanceOwner.sol      owner-shaped: `execute(address to, bytes calldata data)` (a FutarchyDecision is one with no adapter) — plus `isAuthorized` for the core's authority seam
-  src/OwnedAuthority.sol        multi-tenant: one owner per core (claim keyed by msg.sender), adapts an Owner
-  src/GovernanceExecutor.sol    the futarchy executor: proposals, call batches, execute(proposalId) after a pass
-  src/Committee.sol             the weighted signer set (§3)
-  src/AuthVote.sol              the EIP-712 vote/committee envelope verification (AuthCore-compatible)
-  test/                         beacons (both modes), proxy upgrade/init, executor batch, committee weights
+  SPEC.md                            normative: MultiBeacon, governance structures, core rules, proof-input binding
+  src/MultiBeacon.sol                IMultiBeacon: id => implementation; structure per id (or default); setImplementation(id, next, proof); setStructure(id, next, proof)
+  src/GovernedProxy.sol              ERC-1967 beacon slot (= the multibeacon) + id slot; ctor(beacon, id, initData); resolves beacon.implementation(id)
+  src/IGovernanceStructure.sol       isAuthorized(id, caller, next, proof) view; canSetStructure(caller, proof) view
+  src/structures/NullStructure.sol   "permissionless": never authorizes, never changeable — nobody can ever upgrade
+  src/structures/OwnedStructure.sol  one owner address (EOA, executor, committee, authority, …)
+  src/structures/CommitteeStructure.sol   weighted signatures (Committee, §3)
+  src/structures/FutarchyStructure.sol    the executor after a passed decision (GovernanceExecutor)
+  src/structures/AuthorityStructure.sol   IAuthorityModule-shaped predicate
+  src/BeaconRegistry.sol             optional per-project registry: name => (beacon, id)
+  src/IGovernanceAuthority.sol       isAuthorized(core, caller, selector, data) + feeRecipient (the sc IAuthorityModule shape)
+  src/IGovernanceOwner.sol           owner-shaped: execute(address to, bytes calldata data) (a FutarchyDecision is one with no adapter)
+  src/OwnedAuthority.sol             multi-tenant: one owner per core (claim keyed by msg.sender)
+  src/GovernanceExecutor.sol         the futarchy executor: proposals, call batches, execute(proposalId) after a pass
+  src/Committee.sol                  the weighted signer set (§3)
+  src/AuthVote.sol                   the EIP-712 vote/committee envelope verification (AuthCore-compatible)
+  test/                              multibeacon set + structures, proxy init/upgrade, executor batch, committee weights
 ```
 
-### 4.2 The two beacon modes (normative)
+### 4.2 The MultiBeacon — one beacon, a set of contracts, a governance structure
 
-| | **permissionless** | **permissioned** |
-|---|---|---|
-| contract | `PermissionlessBeacon(impl)` | `OwnedBeacon(impl, owner)` |
-| upgrade | `upgradeTo` does not exist (or always reverts) | `upgradeTo(address newImpl)` `onlyOwner` |
-| owner | none, forever | `owner()`; can be the executor (futarchic), a committee, an `IAuthorityModule`, or a bootstrap EOA |
-| used when | the core's immutability is a security property (verifiers, stateless code, data layers) | the system has a governance surface (markets, factories, registries, wallets, gates) |
+```solidity
+interface IMultiBeacon {
+    function implementation(bytes32 id) external view returns (address);   // the core for a contract in the set
+    function implementation() external view returns (address);             // IBeacon compat: id 0
+    function ids() external view returns (bytes32[] memory);               // the set
+    function structureOf(bytes32 id) external view returns (IGovernanceStructure); // per-id override, else default
+    function setImplementation(bytes32 id, address next, bytes calldata proof) external;
+    function setStructure(bytes32 id, IGovernanceStructure next, bytes calldata proof) external;
+}
 
-Owner rules: a beacon owner is a **governance object** — `GovernanceExecutor`
-(a passed futarchy decision's batch calls `beacon.upgradeTo(newImpl)`),
-`Committee` (weighted signed tx calls it), or an `IAuthorityModule` adapter —
-and may be a plain account only during bootstrap, with the handover to a
-governance object as its own deploy intent. An owned beacon with `owner ==
-address(0)` reverts all upgrades (frozen by renounce — the same meaning as a
-permissionless beacon, kept for migration convenience).
+interface IGovernanceStructure {
+    function isAuthorized(bytes32 id, address caller, address next, bytes calldata proof) external view returns (bool);
+    function canSetStructure(address caller, bytes calldata proof) external view returns (bool);
+}
+```
+
+- **A beacon serves a set.** `MultiBeacon` maps `bytes32 id → implementation`
+  (id = `keccak256("project.Contract")`), so **several contracts share one
+  beacon** and one governance decision can move the whole set (or one id). A
+  `GovernedProxy` stores the beacon (ERC-1967 beacon slot) **and its id**; its
+  fallback resolves `beacon.implementation(id)` and delegatecalls the core.
+- **The governance structure is a pluggable contract.** `setImplementation(id,
+  next, proof)` requires `structureOf(id).isAuthorized(id, msg.sender, next,
+  proof)`; `setStructure` requires the current structure's `canSetStructure`.
+  Structures: **NullStructure** ("permissionless" — always false, and its
+  `canSetStructure` is false, so it can never be left), **OwnedStructure**
+  (one owner), **CommitteeStructure** (weighted signatures), **FutarchyStructure**
+  (the executor after a passed decision), **AuthorityStructure**
+  (`IAuthorityModule`-shaped predicate). Structures are per id with a beacon
+  default, so one beacon can carry several structures over its contract set.
+- **"Permissionless" is a structure, not a beacon type.** There is one beacon
+  contract; the permissionless choice is the `NullStructure` you give it (or a
+  set member). A contract that *could* be governed but whose governance is
+  "nobody may upgrade" gets a beacon with `NullStructure` — distinct from an
+  **immutable contract**, which is not wrapped at all (§4.4).
+- **Owner rules.** A structure's authority is a governance object — the
+  `GovernanceExecutor` (a passed futarchy decision's batch calls
+  `setImplementation`), a `Committee` (weighted signed tx), or an
+  `IAuthorityModule` adapter — and may be a plain account only during
+  bootstrap, with the handover to a governance object as its own deploy intent.
 
 ### 4.3 The core rules (normative for every repo)
 
-1. **No owner/admin in the core.** No `owner`, `Ownable`, `admin`, `onlyOwner`,
-   `upgradeTo`, `_authorizeUpgrade`, `Initializable.initializer` ownership.
-   A core is a permissionless implementation shared by many proxies.
-2. **Per-proxy config is initialize-set storage.** Constructor arguments that
+1. **A core is for a contract that can have governance.** A contract with
+   something to govern — config, an authority, upgradeable state, an upgrade
+   surface — is a core behind a `GovernedProxy`. A contract with nothing to
+   govern (immutable by design, stateless, a library) is **not wrapped** at all:
+   no core, no beacon, a plain deployment (§4.4). "Can have governance" is the
+   test; if there is no governance surface, a beacon around it is pure
+   indirection (and, for an authorization-critical contract like a verifier, a
+   backdoor surface).
+2. **No owner/admin in the core.** No `owner`, `Ownable`, `admin`, `onlyOwner`,
+   `upgradeTo`, `_authorizeUpgrade`. A core is a permissionless implementation
+   shared by many proxies.
+3. **Per-proxy config is initialize-set storage.** Constructor arguments that
    differ per proxy or per chain become `initialize(...)` writes into ERC-7201
    namespaced slots (with gaps), called atomically when the proxy is deployed.
    Truly universal constants stay `immutable` only if identical across every
    proxy of the beacon.
-3. **Config that used to be owner-gated consults an authority.** The core
+4. **Config that used to be owner-gated consults an authority.** The core
    stores an `authority` address (set at initialize, changeable only by the
    authority itself); `require(authority.isAuthorized(address(this), msg.sender,
    selector, data))`. `address(0)` means "no config — immutable".
-4. **The proxy is the identity.** State, EIP-712 domain (`address(this)`),
+5. **The proxy is the identity.** State, EIP-712 domain (`address(this)`),
    CREATE2-derived addresses, signed bindings, caches and proof inputs all use
    the proxy address. Anything that hashed the implementation or a core's
-   `codeHash` now binds the **beacon's implementation** (a proof input, not a
-   constant).
-5. **Verification is trustless by beacon.** A dApp/reader verifies a contract
-   by reading the ERC-1967 beacon slot, calling `beacon.implementation()`, and
-   comparing against the pinned core for the deployment (the pattern the
-   markets dApp already uses; one shared helper). Where a consumer attests or
-   proves a view (`resolveOf`, `grantOf`, …), the **beacon + implementation are
+   `codeHash` now binds the **beacon's implementation for the id** (a proof
+   input, not a constant).
+6. **Verification is trustless by beacon.** A dApp/reader reads the ERC-1967
+   beacon slot, the proxy's **id**, and `beacon.implementation(id)`, then
+   compares against the pinned core for the deployment (the pattern the markets
+   dApp already uses; one shared helper). Where a consumer attests or proves a
+   view (`resolveOf`, `grantOf`, …), the **beacon + id + implementation are
    public inputs** of the statement — "valid under impl X" is reproducible and an
    upgrade is an explicit, visible input change, not a silent re-interpretation
    (corelay's cache binding is the read-side half; the package SPEC owns the
    proof-input half).
-6. **A proxy is deployed once per instance**, via the deterministic deploy
-   system: `deploy.config.json` gains a `beaconProxy` primitive (beacon
-   address per chain, `initCall` atomically through the `Batcher`), and the
-   project's `governance` config lists `{name, beacon, core, proxy, owner}`.
+7. **A proxy is deployed once per instance**, via the deterministic deploy
+   system: `deploy.config.json` gains a `governedProxy` primitive (`beacon`,
+   `id`, `initCall` atomically through the `Batcher`), and the project's
+   `governance` config lists `{name, beacon, id, core, proxy, structure}`.
 
-### 4.4 What stays plain (the utility exemption)
+### 4.4 What stays plain — immutable contracts are not wrapped
 
-- The **`Batcher`** (deploy) and **libraries** (`WotsC`, `BlobKzg`, `ChunkLib`,
+The rule from §4.3(1): **no wrapping of immutable contracts.** A contract with
+no governance surface stays a plain deployment; a contract that *can* be
+governed but whose governance decides "nobody may ever upgrade" is a
+`GovernedProxy` over a `MultiBeacon` with `NullStructure` (a structure, not a
+beacon type).
+
+- **The `Batcher`** (deploy) and **libraries** (`WotsC`, `BlobKzg`, `ChunkLib`,
   `Steel`, `BatchCalls` executors, codegen) — no state, no address identity.
-- **Stateless cores with no upgrade surface**: a plain immutable contract and a
-  `BeaconProxy` over a `PermissionlessBeacon` have the same semantics; the plan
-  prefers the beacon form wherever the contract has an address identity that a
-  reader verifies or an EIP-712 domain, and allows plain where it is a library.
+- **Pure/stateless contracts** (`MythosInterp`, `KzgBlobScheme`,
+  `MerkleCommitment`, `BlobLib`, mpmq's verifiers, steel's `Steel.sol` libs,
+  `CallProofDirect`, `MythGas`) — nothing to govern; a beacon would only add
+  an impl-swap surface (and, for a verifier, a signature backdoor).
 - **Per-user smart accounts** (`utils/account` shell + `AccountProxy`, WOTS+C
-  accounts, `sphinc-wallet` wallets, `autolift` Cells): the account's upgrade
-  choice is the *user's* (the backend slot / the account's own validation), not
-  governance. Their **beacons** (e.g. `sphinc-wallet`'s `WalletProvider`, and
-  the `Store`-as-Cell-beacon) follow §4.2 instead.
-- **Data-only registries** (`GroupRegistry`, `KeyRegistry`, `StreamRegistry`):
-  no owner today; they become beacon proxies over a permissionless beacon for
-  uniformity, not because the address is signed — corelay's `stream-binding.v2`
-  payload is `streamId ‖ endpointId ‖ mediaGate ‖ chatGate ‖ anchorApp ‖ expiry`
-  (no registry address); a new registry address just starts an empty
-  per-address announcement log (re-submit, cheap). The **gate** address is the
-  one that is in the signed binding + caches.
+  accounts, `sphinc-wallet` wallets, `autolift` Cells, mpmq's
+  `MayoAccount`/`Mayo4337Account`/`MayoSafeSigner`): the account's upgrade
+  choice is the *user's*, not governance. Their shared **beacons** (e.g.
+  `sphinc-wallet`'s `WalletProvider`, `Store`-as-Cell-beacon) are governance
+  surfaces and do become a `MultiBeacon`.
 - **`extcodecopy` data carriers and their `delegatecall` impls** (mythos
   `LiquidityCodeCarrier` / `LiquidityBranchCarrier` / `LiquidityImplB0/B1`):
   the engine reads the carrier's runtime as a 24-byte entry table and
-  `delegatecall`s the impls; a `BeaconProxy` runtime is not a table and a proxy
-  forwards a regular call (not the delegatecall storage context). A
-  **documented exemption** in the shared package's SPEC (written, so nobody
-  wraps them later).
-- **Pure stateless contracts** (`MythosInterp`): a beacon around a pure function
-  buys nothing and adds an impl-swap surface.
+  `delegatecall`s the impls; a proxy runtime is not a table and a proxy forwards
+  a regular CALL, not the delegatecall storage context. Written into the package
+  SPEC so nobody wraps them later.
 - **Admin-registered handler sets** (mythos `EvmHandler` / `WarpHandler` /
-  `ZkHandler`): the existing upgrade path is `MythosCore.setHandler(new, true)`
-  (admin-gated) — handlers stay plain, no second owner to keep in sync. A
-  handler's authorization-critical dependency (the zk verifier) is a permissionless
-  beacon if it moves at all.
-- **Plain tokens with nothing to govern** (mythos `MythGas`): no admin, no
-  upgrade surface — a beacon would add an owner who could rewrite balance logic
-  with zero governance benefit.
+  `ZkHandler`): the governance path is `MythosCore.setHandler(new, true)` — a
+  handler is replaced by registration, so a beacon would add a second owner.
+- **Ctor-only immutable contracts** (`BlobGitVerifier`, `FutarchyFactory`,
+  `BatchHardFactory`, `Steel`, abstract `OpSteel`, `BlobGit`).
 
 ---
 
@@ -364,26 +412,26 @@ Each row is a PR in that repo; the shared package lands first (§8, G-1).
 
 | repo | contract | today | disposition |
 |---|---|---|---|
-| `eth/markets` | `Event`, `OutcomeToken` | beacon proxies over `UpgradeableBeacon` | swap beacons to `OwnedBeacon` (owner → executor/committee); `Event` core: add `depositBySig`, drop owner; `OutcomeToken` core unchanged |
-| `eth/markets` | `EventFactory`, `Resolver`, `ResolverStake`, `CreditsRegistry` | ERC-1967 proxies, `owner` | `BeaconProxy` + `OwnedBeacon`; cores drop `owner` (authority for config); `Resolver.voteBySig` + `claimTo`; `ResolverStake` repin to `eth/fakeable` (`AuthToken`) |
-| `eth/markets` (futarchy) | `FutarchyDecision`, `FutarchyFactory` | plain ctor (branch only) | core + `BeaconProxy`; batch execution via `GovernanceExecutor`; add the additive PR to `myth/main` |
-| `eth/fakeable` | `FakeableERC20` impls, `UpgradeableBeacon` | beacon proxy | `OwnedBeacon`; core unchanged (already permissionless); `FakeableFactory` unchanged |
-| `eth/sphinc-wallet` | `WalletProvider` (beacon) + `WalletProxy` | beacon proxy | `OwnedBeacon` (owner → executor/committee); keep `salt = keccak256(pubkey)`; `Wallet` core stays user-owned |
-| `eth/autolift` | `Store` (beacon for Cells), `StoreProxy`, `FundingCore` | ERC-1967 + `ownable`, `Store` is an `IBeacon` | `Store` core + `OwnedBeacon`; **keep** `implementation()` (Cell beacon surface) on the core; `FundingCore` core; `CellProxy` unchanged |
-| `eth/sc` | `ModularTokenCore` + modules | `PrimedForwarder` facade + `IAuthorityModule` | core + `OwnedBeacon`; `authority` stays the seam (`GovernanceAuthority`'s governor = executor/committee); keep the forwarder address stable; `ChainConfig` etc. cores |
-| `eth/refuje` | `Refuje` + `RefujeProxy` | ERC-1967 UUPS-style, `OwnableUpgradeable` | core (no owner) + `OwnedBeacon`; config via authority |
-| `eth/utils/auth`, `messaging` | `KeyRegistry`, `GroupRegistry` | plain, no owner | `BeaconProxy` over `PermissionlessBeacon`; core adds an initializer for its ERC-7201 slot |
-| `eth/utils/attest` | `AttestationHub`, `AttestationGate`, verifiers | ctor owner (`setVerifier`) | hub core + `OwnedBeacon` (authority for verifier); verifier cores (`PermissionlessBeacon`) |
-| `eth/utils/flow` | `FlowDeflator`, `SteelFlowExecutor` | ctor args | cores + `OwnedBeacon`; ctor args → initialize |
-| `eth/utils/guard` | `CompartmentGuard` | ctor `admin` | core + `OwnedBeacon`; `admin` → authority (`repair`/`registerModule`) |
+| `eth/markets` | `Event`, `OutcomeToken` | beacon proxies over `UpgradeableBeacon` | one `MultiBeacon` with ids `Event`, `OutcomeToken` (a set), `FutarchyStructure`/`CommitteeStructure`; `Event` core: add `depositBySig`, drop owner; `OutcomeToken` core unchanged |
+| `eth/markets` | `EventFactory`, `Resolver`, `ResolverStake`, `CreditsRegistry` | ERC-1967 proxies, `owner` | `GovernedProxy` + `MultiBeacon` (ids `EventFactory`, `Resolver`, `ResolverStake`, `CreditsRegistry`); cores drop `owner` (authority for config); `Resolver.voteBySig` + `claimTo`; `ResolverStake` repin to `eth/fakeable` (`AuthToken`) |
+| `eth/markets` (futarchy) | `FutarchyDecision`, `FutarchyFactory` | plain ctor (branch only) | `FutarchyDecision` core + `GovernedProxy` (id `FutarchyDecision`); `FutarchyFactory` plain (no governance); batch execution via `GovernanceExecutor`; additive PR to `myth/main` |
+| `eth/fakeable` | `FakeableERC20` impls, `UpgradeableBeacon` | beacon proxy | `MultiBeacon` (id `FakeableERC20`); core unchanged (already permissionless); `FakeableFactory` unchanged |
+| `eth/sphinc-wallet` | `WalletProvider` (beacon) + `WalletProxy` | beacon proxy | `MultiBeacon` (id `Wallet`, structure = futarchy/committee); keep `salt = keccak256(pubkey)`; `Wallet` core stays user-owned |
+| `eth/autolift` | `Store` (beacon for Cells), `StoreProxy`, `FundingCore` | ERC-1967 + `ownable`, `Store` is an `IBeacon` | `Store` core + `MultiBeacon`; **keep** `implementation()` (Cell beacon surface) on the core (it becomes the MultiBeacon's id-0 answer); `FundingCore` core; `CellProxy` unchanged |
+| `eth/sc` | `ModularTokenCore` + modules | `PrimedForwarder` facade + `IAuthorityModule` | cores + `MultiBeacon` (a set: core + modules, ids `TokenCore`, `Module:*`); `authority` stays the seam (`GovernanceAuthority`'s governor = executor/committee); keep the forwarder address stable; `ChainConfig` etc. cores |
+| `eth/refuje` | `Refuje` + `RefujeProxy` | ERC-1967 UUPS-style, `OwnableUpgradeable` | core (no owner) + `MultiBeacon`; config via authority |
+| `eth/utils/auth`, `messaging` | `KeyRegistry`, `GroupRegistry` | plain, no owner | **not wrapped** (no governance surface — §4.3(1)); keep plain; if a governance surface is ever added it becomes a core + `GovernedProxy` with a `NullStructure` |
+| `eth/utils/attest` | `AttestationHub`, `AttestationGate`, verifiers | ctor owner (`setVerifier`) | hub core + `MultiBeacon` (id `Hub`, structure = futarchy/committee/authority); verifiers **plain** (stateless) |
+| `eth/utils/flow` | `FlowDeflator`, `SteelFlowExecutor` | ctor args | cores + `MultiBeacon` (one set); ctor args → initialize |
+| `eth/utils/guard` | `CompartmentGuard` | ctor `admin` | core + `MultiBeacon`; `admin` → authority (`repair`/`registerModule`) |
 | `eth-utils` deploy | `Batcher` | plain | **exempt** (utility) |
-| steel-restole | `BatchHard`, `BatchHardFactory`, verifiers, `LightClientAnchor` | UUPS + inline proxy + immutable factory | `BatchHard` core + `OwnedBeacon` (owner = executor/committee); factory `create` deploys `BeaconProxy`; **5 per-instance immutables → initialize storage** (imageId/receipts, policy/callProof, optimismPortal); verifier cores + `PermissionlessBeacon`; **exempt**: `Steel.sol` libraries, `BatchHardFactory` (stateless deployer constant — like the `Batcher`), abstract `OpSteel` (no instance of its own), `CallProofDirect` optional (no state/config, but has an address identity so a permissionless beacon is consistent) |
-| prawna | `PrawnaGateway`, `BlobGate`, `BlobGit`, `BlobGitVerifier` | hand-rolled UUPS + owner; `owner` on `BlobGate`; no owner on BlobGit | **gateway address must be preserved** (CREATE2 pieces, BlobGit domain, loader `version`). The shim must be **a new implementation installed in the existing `IMPLEMENTATION_SLOT` via the current UUPS `upgradeTo`** (not new proxy bytecode): the old logic gates the transition, then the beacon owns upgrades and the old slot is cleared (never two upgrade authorities); the core must **bump `version` on beacon upgrade** (the loader's mid-session detection). `BlobGate` core + `OwnedBeacon` (**new address — it is a plain contract with no slot**; a re-point, not a preserved address: messaging `GroupRegistry.gateOf`, corelay's adapter config, and any JS/Rust caller's configured gate address — `@prawna/loader` preflight, `@prawna/repost`; nothing in prawna's contracts hardcodes the gate, the four selectors stay valid as long as the ABI does — a config/docs change on prawna's side); `BlobGit` → **`PermissionlessBeacon` or plain, never `OwnedBeacon`** (its per-repo owner is an auth domain; a beacon owner could swap who may push; a new address is a **new repo world** — repoIds `keccak256(owner, name)` survive at the old contract but no signer can authorise under the new EIP-712 domain, so "plain/permissionless" is also the cheapest: no address move, no reset); `BlobGitVerifier` → **plain** (stateless, per-chain immutables: a beacon just moves them to storage for nothing); ChunkLib pieces stay plain data |
-| corelay | `StreamRegistry`, `PaymentGate` | no owner / immutable `_owner` + ctor-set `price = 0.001 ether` | `StreamRegistry` → `BeaconProxy` + `PermissionlessBeacon` (no ctor/immutables ⇒ no initializer; ERC-7201 slot for the mapping); `PaymentGate` core + `OwnedBeacon`: `_owner` immutable **must move to storage/authority** (an immutable in a core is the core's deployer, not governance) and the constructor-set `price = 0.001 ether` **must be an initializer call batched atomically** with the proxy (a missed init = price 0 = free grants); storage slots 0-2 → ERC-7201; **bind beacon implementation + version into gate cache keys and proof inputs** (a permissioned upgrade must invalidate live cached grants; `policyEpoch` only gates denials) — **landed early by corelay `0030af4`**: `Gate::version()` reads the EIP-1967 beacon slot → `implementation()` (plain gate ⇒ `None`), `GateCache::note_version` evicts every cached decision for the gate on a change, persisted in `StoredCache.gate_versions`, anvil fixture `BeaconGateFixture` + tests; the proof-input half is the package SPEC's (`SPEC.md` in G-1); `PaymentGate` address load-bearing (signed `corelay.stream-binding.v2` announcement + paid grants at the gate address) — preserve via UUPS-slot shim or explicit new world; `StreamRegistry` address is not signed (re-submit the record) |
-| mpmq | verifiers, accounts/signers | plain, all immutables | **all mpmq contracts exempt**: wallets are per-user (§4 — `MayoAccount`, `Mayo4337Account`, `MayoSafeSigner`, `MayoAuthorization` stay plain, out of scope); verifiers stay plain — a `PermissionlessBeacon` gives **zero capability** (no owner, no upgrade) while moving the proven runtime bytes behind `beacon.implementation()` (the address→semantics link weakens) and turning compile-time parameter sets (`bool mayo5` ⇒ two verifier flavors) into storage; `MayoPrivateSigner`/`MayoNaysayer` excluded outright. If a stateful verifier ever moves, only `MayoStoredVerifier` / `MayoChunkedVerifier` with a permissionless beacon + ERC-7201 + atomic init + layout test |
-| mythos | `MythosCore`, `MythosDecider`, peripherals | `admin` + immutables; `code[]` carriers | cores + `OwnedBeacon`; immutables → initialize; `admin` → authority (an `admin`-shaped gate or `isAuthorized`); **exempt**: `MythosInterp`, `MythosGas`, the `extcodecopy` carriers **and their delegatecall impls**, and the admin-registered handlers (`EvmHandler`/`WarpHandler`/`ZkHandler` — migration = `setHandler`, not a beacon); verifier → permissionless beacon only |
-| gkgoat-worker | `CreativeGate`, `ModelManager`, `ModelWallet` | UUPS + `AccessControl` `owners[]`; custom CREATE2 | cores (roles stay for config) + `OwnedBeacon` (upgrade authority moves to the beacon); `ModelWallet` beacon-aware `predictWallet` + versioned salt (pre-funded counterfactuals keep their address); **CreativeGate's address must be preserved** (risc0 guest journals bind `gate`) — an in-place shim through the existing UUPS slot like prawna, or an explicit migrate+reconfig; **exempt**: `ShimSafeFactory`, `Shim` (dual-sig admins, no proxy), `DelegatedX402Payer` (one-shot per policy); `ModelWallet` may stay immutable (leaf) or become a `BeaconProxy`; browser artifacts resolve `beacon.implementation()` |
-| blobvernance | `DataRegistry`, `AttestationHub`, `LeanProofRegistry` | ctor owner / dead owner; **no `transferOwnership` anywhere** | cores + `OwnedBeacon` (the bootstrap authority is an initialize param — the lack of a handoff function is moot once `owner` is gone); `publish` **must stay directly callable** (reads `blobhash(i)` from the publishing tx — a relayer/committee envelope would read 0); `setScheme` is a live semantic upgrade over all records of that scheme (freeze `isBlobAnchored` into the record at publish if wanted); drop the dead `LeanProofRegistry.owner`; **exempt**: `KzgBlobScheme`/`MerkleCommitment`/`BlobLib` (stateless), `FutarchyFactory` (plain ctor factory) |
+| steel-restole | `BatchHard`, `BatchHardFactory`, verifiers, `LightClientAnchor` | UUPS + inline proxy + immutable factory | `BatchHard` core + `MultiBeacon` (structure = futarchy/committee); factory `create` deploys `GovernedProxy`; **5 per-instance immutables → initialize storage** (imageId/receipts, policy/callProof, optimismPortal); `CallProofVerifier`/`DirectVerifier`/`ZkVerifier` cores on the same or a sibling `MultiBeacon` (a set: `BatchHard` + its verifiers upgrade together); `LightClientAnchor` core + `MultiBeacon` (or plain if no governance); **not wrapped**: `Steel.sol` libs, `BatchHardFactory` (stateless deployer), abstract `OpSteel`, `CallProofDirect` (no state/config) |
+| prawna | `PrawnaGateway`, `BlobGate`, `BlobGit`, `BlobGitVerifier` | hand-rolled UUPS + owner; `owner` on `BlobGate`; no owner on BlobGit | **gateway address must be preserved** (CREATE2 pieces, BlobGit domain, loader `version`). The shim must be **a new implementation installed in the existing `IMPLEMENTATION_SLOT` via the current UUPS `upgradeTo`** (not new proxy bytecode): the old logic gates the transition, then a `MultiBeacon` (id `Gateway`) owns upgrades and the old slot is cleared (never two upgrade authorities); the core must **bump `version` on beacon upgrade** (the loader's mid-session detection). `BlobGate` core + `MultiBeacon` (**new address — plain, no slot**; a re-point: messaging `GroupRegistry.gateOf`, corelay's adapter config, `@prawna/loader` preflight, `@prawna/repost`; the four selectors stay valid while the ABI does); `BlobGit` → **not wrapped** (no governance surface: its per-repo owner is an auth domain, not governance; a structure that could swap it is a backdoor, and a new address is a **new repo world** — repoIds `keccak256(owner, name)` survive at the old contract but no signer can authorise under the new EIP-712 domain; plain = no address move, no reset); `BlobGitVerifier` → **not wrapped** (stateless, per-chain immutables); ChunkLib pieces stay plain data |
+| corelay | `StreamRegistry`, `PaymentGate` | no owner / immutable `_owner` + ctor-set `price = 0.001 ether` | `StreamRegistry` → **not wrapped** (no governance surface: no owner, no ctor, no config); `PaymentGate` core + `GovernedProxy` on a `MultiBeacon` (id `PaymentGate`, structure = futarchy/committee): `_owner` immutable **must move to storage/authority** (an immutable in a core is the core's deployer, not governance) and the constructor-set `price = 0.001 ether` **must be an initializer call batched atomically** with the proxy (a missed init = price 0 = free grants); storage slots 0-2 → ERC-7201; **bind beacon id + implementation + version into gate cache keys and proof inputs** (a structure-approved upgrade must invalidate live cached grants; `policyEpoch` only gates denials) — **landed early by corelay `0030af4`**: `Gate::version()` reads the EIP-1967 beacon slot → `implementation()` (plain gate ⇒ `None`), `GateCache::note_version` evicts every cached decision for the gate on a change, persisted in `StoredCache.gate_versions`, anvil fixture `BeaconGateFixture` + tests; the proof-input half is the package SPEC's (`SPEC.md` in G-1); `PaymentGate` address load-bearing (signed `corelay.stream-binding.v2` announcement + paid grants at the gate address) — preserve via UUPS-slot shim or explicit new world; `StreamRegistry` address is not signed (re-submit the record) |
+| mpmq | verifiers, accounts/signers | plain, all immutables | **all mpmq contracts not wrapped** (no governance surface — §4.3(1)): wallets are per-user (§4 — `MayoAccount`, `Mayo4337Account`, `MayoSafeSigner`, `MayoAuthorization`), verifiers are stateless proofs (wrapping would move the proven runtime bytes behind `beacon.implementation()` — the address→semantics link weakens — and turn compile-time `bool mayo5` parameter sets into storage); `MayoPrivateSigner`/`MayoNaysayer` excluded outright. If a stateful verifier ever needs governance, only `MayoStoredVerifier` / `MayoChunkedVerifier` with a `MultiBeacon` + ERC-7201 + atomic init + layout test |
+| mythos | `MythosCore`, `MythosDecider`, peripherals | `admin` + immutables; `code[]` carriers | cores + `MultiBeacon` (a set: `MythosCore` + `MythosDecider` + peripherals); immutables → initialize; `admin` → authority (an `admin`-shaped gate or `isAuthorized`); **not wrapped**: `MythosInterp`, `MythosGas`, the `extcodecopy` carriers **and their delegatecall impls** (`LiquidityImplB0/B1`), and the admin-registered handlers (`EvmHandler`/`WarpHandler`/`ZkHandler` — migration = `setHandler`, not a beacon) |
+| gkgoat-worker | `CreativeGate`, `ModelManager`, `ModelWallet` | UUPS + `AccessControl` `owners[]`; custom CREATE2 | cores (roles stay for config) + `MultiBeacon` (a set: `CreativeGate` + `ModelManager`; structure = futarchy/committee); `ModelWallet` beacon-aware `predictWallet` + versioned salt (pre-funded counterfactuals keep their address); **CreativeGate's address must be preserved** (risc0 guest journals bind `gate`) — in-place shim through the existing UUPS slot like prawna, or explicit migrate+reconfig; **not wrapped**: `ShimSafeFactory`, `Shim` (dual-sig admins, no proxy), `DelegatedX402Payer` (one-shot per policy); `ModelWallet` stays a leaf (no governance); browser artifacts resolve `beacon.implementation(id)` |
+| blobvernance | `DataRegistry`, `AttestationHub`, `LeanProofRegistry` | ctor owner / dead owner; **no `transferOwnership` anywhere** | cores + `MultiBeacon` (a set: `DataRegistry` + `AttestationHub` + `LeanProofRegistry`; structure = futarchy/committee; the bootstrap authority is an initialize param — the lack of a handoff function is moot once `owner` is gone); `publish` **must stay directly callable** (reads `blobhash(i)` from the publishing tx — a relayer/committee envelope would read 0); `setScheme` is a live semantic upgrade over all records of that scheme (freeze `isBlobAnchored` into the record at publish if wanted); drop the dead `LeanProofRegistry.owner`; **not wrapped**: `KzgBlobScheme`/`MerkleCommitment`/`BlobLib` (stateless), `FutarchyFactory` (plain ctor factory) |
 | utils/account, utils/wots | shells, kernels, factories | permissionless, per-user | **out of scope for governance** (the user's choice, not governance) |
 
 ---
@@ -404,6 +452,10 @@ Each row is a PR in that repo; the shared package lands first (§8, G-1).
 - **No governance over per-user accounts.** The user-mutable backend slot is
   the user's decision, not a governance surface.
 - **No change to the deploy `Batcher`** (utility exemption).
+- **No wrapping of immutable contracts.** A contract with no governance surface
+  stays a plain deployment; a contract that can be governed but whose governance
+  is "nobody may ever upgrade" is a `GovernedProxy` over a `MultiBeacon` with a
+  `NullStructure` (a structure, not a beacon type).
 
 ---
 
@@ -424,8 +476,8 @@ idle 27h). Summary of each reply and what it changes in the plan:
   Follow-up reply (same day): **exempt** `Steel.sol` (libraries),
   `BatchHardFactory` (stateless deployer, like the `Batcher`), abstract
   `OpSteel` (no instance of its own; its `optimismPortal` still becomes storage
-  in a concrete subclass), and optionally `CallProofDirect` (no state/config —
-  its address identity is why a permissionless beacon is consistent);
+  in a concrete subclass), and `CallProofDirect` (no state/config — nothing
+  to govern, not wrapped);
   **load-bearing**: `LightClientAnchor` (consumers pin `anchors[configID]`,
   seed-only-once ⇒ a re-deploy loses the seeded anchor — same class as
   prawna's gateway), while `CallProofVerifier`/`DirectVerifier`/`ZkVerifier`
@@ -442,12 +494,11 @@ idle 27h). Summary of each reply and what it changes in the plan:
   address; a fresh deployment is a new content world. Wants the shared beacon,
   a governance-owner adapter with the `onlyOwner` call shape, AuthCore instead
   of its own `SigCheck`.
-  Follow-up reply (same day): corrections — `BlobGit` is **permissionless-beacon
-  or plain, never `OwnedBeacon`** (a beacon owner could swap the contract that
-  decides who pushes to a repo — the mpmq backdoor); `BlobGitVerifier` is
-  stateless with **per-chain immutable** config (plain preferred; a beacon would
-  move them to storage for nothing); ChunkLib pieces are data carriers, stay
-  plain. **The shim hazard**: the gateway's `PrawnaProxy` runtime is a fixed
+  Follow-up reply (same day): corrections — `BlobGit` is **never wrapped** (no
+  governance surface; a structure that could swap it is a backdoor over who may
+  push to a repo — the mpmq argument); `BlobGitVerifier` is stateless with
+  **per-chain immutable** config (plain; a beacon would move them to storage for
+  nothing); ChunkLib pieces are data carriers, stay plain. **The shim hazard**: the gateway's `PrawnaProxy` runtime is a fixed
   ERC-1967 stub, so a `BeaconResolver` cannot be new proxy bytecode — it must be
   a new implementation installed in `IMPLEMENTATION_SLOT` through the existing
   UUPS `upgradeTo`; the old logic gates the transition, then the beacon owns
@@ -495,36 +546,35 @@ idle 27h). Summary of each reply and what it changes in the plan:
   add the epoch check to the positive path only if an upgrade changes policy
   semantics).
 - **mpmq (t-64f0)**: **no proxies, no owner, no initializer anywhere**; all
-  config immutable. **A permissioned beacon over a verifier voids the
-  post-quantum guarantee** (the verifier is the authorization). ⇒ permissionless
-  beacons only for verifiers; `keyHash`/`safe`/`entryPoint` are genuine
-  immutables (moving them to storage is a regression); `MayoPrivateSigner` and
-  `MayoNaysayer` excluded. Wants a permissionless/sealed beacon, a
-  MAYO-authorized governance-owner (no ECDSA in the control path), AuthCore
-  with a MAYO hook, and a CREATE2 `BeaconProxy` factory with per-instance
-  immutable args (or initializer).
+  config immutable. **A structure that could swap a verifier voids the
+  post-quantum guarantee** (the verifier is the authorization). ⇒ not wrapped;
+  `keyHash`/`safe`/`entryPoint` are genuine immutables (moving them to storage
+  is a regression); `MayoPrivateSigner` and `MayoNaysayer` excluded. Wants a
+  sealed/permissionless structure, a MAYO-authorized governance-owner (no ECDSA
+  in the control path), AuthCore with a MAYO hook, and a CREATE2 governed-proxy
+  factory with per-instance immutable args (or initializer).
   Follow-up reply (same day, review): asks for **all mpmq contracts exempt** —
   (a) the per-user wallets are §4 per-user accounts (out of scope), (b) the
-  verifiers: a `PermissionlessBeacon` gives **zero capability** (no owner, no
+  verifiers: a `NullStructure` beacon gives **zero capability** (no owner, no
   upgrade), costs a delegatecall + cold beacon SLOAD per verification, and
   **loses the artifact property** (the proof story is about the exact runtime
-  bytes at the deployed address; behind a beacon the proven bytes move to
-  `beacon.implementation()`, a weaker link), and the two MAYO parameter sets are
-  compile-time constants (`bool mayo5`), not mutable config. **Load-bearing**
+  bytes at the deployed address; behind a proxy the proven bytes move to
+  `beacon.implementation(id)`, a weaker link), and the two MAYO parameter sets
+  are compile-time constants (`bool mayo5`), not mutable config. **Load-bearing**
   (not yet live — nothing deployed): the verifier address is pinned immutable in
   every wallet (`keyLength`/`proofLength` snapshotted at wallet construction),
   `address(this)` is inside three digests (`MAYO-ACCOUNT-v1` callDigest,
   `MAYO-SAFE-v1` signingDigest, `MayoChunkedVerifier.sessionId`), `keyHash`
   binds the account identity, and `safe`/`entryPoint` are pinned. Only
   `MayoStoredVerifier`/`MayoChunkedVerifier` (real storage) could defensibly be
-  permissionless `BeaconProxy` + ERC-7201 + atomic init later.
+  a `GovernedProxy` (NullStructure) + ERC-7201 + atomic init later.
 - **mythos (t-7e8e)**: `MythosCore.admin`, `MythosDecider.admin` (no
   transfer), `setHandler` as the actual upgrade surface; handlers/peripherals
   immutables; `code[]` carriers read via `extcodecopy` (address20‖selector4)
   **cannot be beacon proxies**; `MythosLibrary` hashes `address(this)`
-  (fine under a proxy); no governance code. ⇒ cores + `OwnedBeacon`, immutables
-  → storage, admin → authority, carriers stay plain; storage-layout freeze +
-  layout test. Follow-up reply (same day) adds the exemptions (§4.4):
+  (fine under a proxy); no governance code. ⇒ cores + `MultiBeacon` (a set:
+  core + decider + peripherals), immutables → storage, admin → authority,
+  carriers stay plain; storage-layout freeze + layout test. Follow-up reply (same day) adds the exemptions (§4.4):
   `MythosInterp` (pure), `MythosGas` (plain token, nothing to govern), the
   carriers **plus their delegatecall impls** (`LiquidityImplB0/B1` — a proxy
   forwards a regular call, not the delegatecall storage context), and the
@@ -540,7 +590,7 @@ idle 27h). Summary of each reply and what it changes in the plan:
   versioned salt; live proxies on 1/8453/84532 (migrate-vs-new-deploy call);
   browser panels pin bytecode hashes ⇒ resolve `implementation()`; OZ `Upgrades`
   scripts → beacon flow. Wants: shared beacon + owner adapters (EOA /
-  owners[] / futarchic), CREATE2 beacon-proxy factory + versioned salt,
+  owners[] / futarchic), CREATE2 governed-proxy factory + versioned salt,
   AuthCore, committee registry, versioned bytecode-hash registry.
   Follow-up reply (same day): **exempt** `ShimSafeFactory` (stateless, immutable
   factory), `Shim` (no owner/upgrade; two fixed admins, dual-sig rotation),
@@ -575,11 +625,13 @@ idle 27h). Summary of each reply and what it changes in the plan:
   `execute(address to, bytes calldata data)` so a `FutarchyDecision` is an
   owner with no adapter.
 
-Carried into the design: the shared `OwnedBeacon` owner interface
-(`IGovernanceExecutor`-shaped `execute`), `AuthCore`-based envelopes everywhere
-(no fifth signature scheme), the CREATE2 beacon-proxy factory + versioned salt,
-permissionless-only verifiers where immutability is the security property, and
-a storage-layout test per repo.
+Carried into the design: the `MultiBeacon` + governance-structure shape (one
+beacon per contract set, the structure a pluggable contract), the
+`execute(address to, bytes calldata data)` owner interface, `AuthCore`-based
+envelopes everywhere (no fifth signature scheme), the CREATE2 governed-proxy
+factory + versioned salt, "immutable contracts are not wrapped" as the §4.3(1)
+rule (which subsumes every exemption the terminals asked for), and a
+storage-layout test per repo.
 
 ---
 
@@ -587,15 +639,15 @@ a storage-layout test per repo.
 
 | id | milestone | done when |
 |---|---|---|
-| G-1 | **`eth/utils/governance` package** (`PermissionlessBeacon`, `OwnedBeacon`, `BeaconProxy`, `BeaconRegistry`, `IGovernanceAuthority`/`OwnedAuthority`, `AuthVote`, `Committee`, `GovernanceExecutor`, `SPEC.md`) | forge tests: both beacon modes, proxy init/upgrade, executor batch atomicity + replay, committee weighted threshold + roster-only-by-elector, AuthVote windows/nonces/1271; **`SPEC.md` defines the proof-input binding**: a decision/attestation over a proxy names `(beacon, implementation)` (or the implementation version) as public inputs, so a reader/proof that re-derives a view from calldata binds the code it ran against (corelay requested it) |
+| G-1 | **`eth/utils/governance` package** (`MultiBeacon`, `GovernedProxy`, `IGovernanceStructure`, the structures `NullStructure`/`OwnedStructure`/`CommitteeStructure`/`FutarchyStructure`/`AuthorityStructure`, `BeaconRegistry`, `IGovernanceAuthority`/`OwnedAuthority`/`IGovernanceOwner`, `AuthVote`, `Committee`, `GovernanceExecutor`, `SPEC.md`) | forge tests: one beacon serving a set (ids, per-id + default structures), `setImplementation`/`setStructure` structure-gating (NullStructure never authorizes and can never be left), proxy init/upgrade, executor batch atomicity + replay, committee weighted threshold + roster-only-by-elector, AuthVote windows/nonces/1271; **`SPEC.md` defines the proof-input binding**: a decision/attestation over a proxy names `(beacon, id, implementation)` (or the implementation version) as public inputs, so a reader/proof that re-derives a view from calldata binds the code it ran against |
 | G-2 | **signed votes in `markets`** (`Event.depositBySig`, `Resolver.voteBySig`, `claimTo`, `AuthToken` repin) | a relayer submits a signed vote for an EOA and for a 1271 smart account; replay/expired refused; `forge test` green |
 | G-3 | **committees elected by futarchy** (`Committee` + `GovernanceExecutor` + `FutarchyFactory`/`FutarchyDecision` batch) | a passed decision sets the roster; weighted signatures execute a tx; a weight change is a decision; a failed decision cannot execute |
 | G-4 | **futarchy branch merge** (blobvernance `FutarchyDecision`/`FutarchyFactory`/site readout onto `main` + the batch/signed-vote additions) | `markets` `forge test` + site e2e green on `main` |
-| G-5 | **deploy integration** (`beaconProxy` primitive in `eth/deploy`; `beacon`/`core`/`proxy`/`owner` in `deploy.config.json`; state records) | offline `predicted` matches on-chain for a beacon proxy + core on anvil; `deploy check` verifies the beacon slot |
-| G-6 | **migration wave 1** (this workspace: markets, fakeable, sphinc-wallet, autolift, sc, refuje) | each repo's cores are ownerless, proxies are `BeaconProxy`, beacons are `OwnedBeacon`, tests green |
-| G-7 | **migration wave 2** (utils: attest, flow, guard, auth/KeyRegistry, messaging) | as above; `utils` gate green |
-| G-8 | **link wave** (steel-restole, prawna, corelay, mpmq, mythos, gkgoat-worker, blobvernance — each via its terminal) | each repo's own PR merged with the core/beacon split (or a documented exemption), the hazards of §5 addressed |
-| G-9 | **cleanup** | all `UUPSUpgradeable`/`_authorizeUpgrade`/`UpgradeableBeacon` in link repos removed or documented; dApp verification helper uses the beacon slot; docs updated |
+| G-5 | **deploy integration** (`governedProxy` primitive in `eth/deploy`; `beacon`/`id`/`core`/`proxy`/`structure` in `deploy.config.json`; state records) | offline `predicted` matches on-chain for a governed proxy + core on anvil; `deploy check` verifies the beacon slot, the id and `implementation(id)` |
+| G-6 | **migration wave 1** (this workspace: markets, fakeable, sphinc-wallet, autolift, sc, refuje) | each repo's cores are ownerless, proxies are `GovernedProxy`, beacons are `MultiBeacon` with a governance structure (one per contract set where it makes sense), tests green |
+| G-7 | **migration wave 2** (utils: attest, flow, guard) | as above; `utils` gate green; `KeyRegistry`/`GroupRegistry` stay plain (no governance surface) |
+| G-8 | **link wave** (steel-restole, prawna, corelay, mpmq, mythos, gkgoat-worker, blobvernance — each via its terminal) | each repo's own PR merged with the core/`MultiBeacon` split (immutable contracts left plain), the hazards of §5 addressed |
+| G-9 | **cleanup** | all `UUPSUpgradeable`/`_authorizeUpgrade`/`UpgradeableBeacon` in link repos removed or documented; dApp verification helper reads the beacon slot + id + `implementation(id)`; docs updated |
 
 Order: G-1 → G-2 → G-3 → G-4 → G-5 → G-6 → G-7 → G-8 → G-9 (G-6/G-7 can
 overlap once G-5 lands; G-8 starts with the terminals that replied).
@@ -619,11 +671,12 @@ overlap once G-5 lands; G-8 starts with the terminals that replied).
   `immutable` that used to hold `msg.sender` (corelay `_owner`, mythos `admin`,
   prawna `owner`) reads the factory/batcher behind a proxy. All owner/admin
   state moves to storage + authority.
-- **A permissioned beacon around a security-critical core is a backdoor.**
-  mpmq's verifier is the authorization: a beacon owner who can swap it can
-  accept any signature. Rule: verifiers / authorization-critical cores get a
-  **permissionless** beacon; where an owner is needed it must itself be a
-  governance object (futarchy/committee/MAYO-authorized authority), never a key.
+- **A mutable structure over a security-critical core is a backdoor.**
+  mpmq's verifier is the authorization: a structure that can swap it can accept
+  any signature. Rule: an authorization-critical core is either **not wrapped**
+  (immutable by design, the §4.3(1) default) or gets a `NullStructure` (nobody
+  may ever upgrade); where a structure is needed it must itself be a governance
+  object (futarchy/committee/MAYO-authorized authority), never a key.
 - **The address is the identity.** Changing a proxy address changes the
   EIP-712 domain (BlobGit, OutcomeToken), CREATE2-derived addresses (prawna
   pieces), signed bindings (corelay), counterfactual wallet addresses
@@ -634,11 +687,11 @@ overlap once G-5 lands; G-8 starts with the terminals that replied).
   address is load-bearing the plan keeps it (`BeaconResolver` shim for the
   prawna gateway) or requires an explicit new-deployment decision.
 - **`code[]` carriers cannot be proxies** (mythos): the engine reads the
-  carrier's runtime with `extcodecopy` (address20‖selector4); a `BeaconProxy`
-  runtime is not a selector table, and a proxy forwards a regular CALL (not the
-  delegatecall storage context) so the impls stay plain too. The contract that
-  does the `delegatecall` can be a proxy; the carriers/impls are documented
-  exemptions in the package SPEC.
+  carrier's runtime with `extcodecopy` (address20‖selector4); a proxy runtime is
+  not a selector table, and a proxy forwards a regular CALL (not the delegatecall
+  storage context) so the impls stay plain too. The contract that does the
+  `delegatecall` can be a proxy; the carriers/impls are immutable contracts and
+  so not wrapped (§4.3(1), stated in the package SPEC).
 - **Futarchy elects → who can call `setRoster`?** Only the executor after a
   passed decision. The futarchy needs a live decision mechanism for elections
   (two Events + T + `minPool`); a dead market means a frozen committee. OQ-2:
@@ -662,14 +715,15 @@ overlap once G-5 lands; G-8 starts with the terminals that replied).
   replaced only by a passed futarchy decision (with its T/minPool). OQ-3: add
   an optional per-committee timelock for high-value calls?
 - **Deploy/system compatibility.** `mythdao-deploy` must learn the
-  `beaconProxy` primitive and the `beacon/core/proxy/owner` manifest; the deploy
-  state is per-chain; existing `launch.spec.json` `governance` entries gain
-  `beacon`/`core`.
+  `governedProxy` primitive and the `beacon`/`id`/`core`/`proxy`/`structure`
+  manifest; the deploy state is per-chain; existing `launch.spec.json`
+  `governance` entries gain `beacon`/`id`/`core`.
 - **Old `UpgradeableBeacon` consumers.** Markets, fakeable, sphinc-wallet use
-  OZ `UpgradeableBeacon`; swapping to `OwnedBeacon` keeps `implementation()` +
-  `upgradeTo` + `owner()` so dApp checks (`beacon.implementation()`) and
-  `launch`'s governance reads keep working; `UpgradeableBeacon` becomes
-  deprecated in the link.
+  OZ `UpgradeableBeacon`. `MultiBeacon.implementation()` (no args, id 0) keeps
+  the IBeacon read working for a single-contract set; `launch`'s governance
+  reads (`owner()`) move to reading `structureOf(id)`; `UpgradeableBeacon` is
+  deprecated in the link. Where one beacon served a single contract today, the
+  move to `MultiBeacon` is the id-0 set.
 - **Two `fakeable` pins.** `markets`' submodule is an older `fakeable` without
   `AuthToken`; G-2 needs the repin before `depositBySig`/`approveWithAuthorization`
   compile.
@@ -695,7 +749,15 @@ overlap once G-5 lands; G-8 starts with the terminals that replied).
   §3/§4)?
 - **OQ-4**: name — `eth/utils/governance` vs `eth/utils/gov`; `GovernanceExecutor`
   vs `ProposalExecutor`. Pending review.
-- **OQ-5**: should a permissionless beacon be a distinct contract or an
-  `OwnedBeacon` with `owner == 0`? The plan keeps both (a distinct
-  `PermissionlessBeacon` has no upgrade path in its bytecode at all — stronger
-  than "owner is zero").
+- **OQ-5**: resolved by the change — there is one `MultiBeacon`, and
+  "permissionless" is the `NullStructure` (a structure), not a beacon type. A
+  `NullStructure` returns false for every upgrade and for every structure change,
+  so it can never be left; an *immutable contract* (no governance surface) is
+  not wrapped at all.
+- **OQ-6**: id naming and granularity — one `MultiBeacon` per project (ids
+  `project.Contract`) vs per family (e.g. one for markets' Event+OutcomeToken,
+  another for its factory/resolver/credits). The plan leans one per project
+  with per-id structures, splitting only where the upgrade cadence differs.
+- **OQ-7**: structure granularity — a per-id `CommitteeStructure` for a
+  high-value contract while the beacon default is a `FutarchyStructure`; the
+  default-vs-override mechanism supports it, the deploy config must name which.
