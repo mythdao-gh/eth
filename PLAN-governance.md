@@ -298,6 +298,7 @@ interface IMultiBeacon {
     function implementation() external view returns (address);             // IBeacon compat: id 0
     function ids() external view returns (bytes32[] memory);               // the set
     function structureOf(bytes32 id) external view returns (IGovernanceStructure); // per-id override, else default
+    function registerCore(bytes32 id, address impl, bytes calldata proof) external; // id unset; default structure's canSetStructure gates it
     function setImplementation(bytes32 id, address next, bytes calldata proof) external;
     function setStructure(bytes32 id, IGovernanceStructure next, bytes calldata proof) external;
 }
@@ -356,10 +357,18 @@ interface IGovernanceStructure {
   is `NullStructure` is therefore **permanently frozen** — that is the point:
   a contract whose governance says "never upgradeable" cannot be re-governed.
   Changing a per-id override requires the override's own structure to allow it.
-- **id 0 is the default.** `implementation()` (no-arg, IBeacon compat) returns
-  the id-0 implementation; a single-contract set uses id 0 (e.g.
-  `steel.BatchHard` = id 0). A `GovernedProxy` stores its id and resolves
-  `beacon.implementation(id)`.
+- **id 0 is the default, and `implementation()` is id-0 only.**
+  `implementation()` (no-arg, IBeacon compat) returns the **id-0**
+  implementation; it must not be relied on by a proxy whose id is non-zero (a
+  generic `BeaconProxy` over a `MultiBeacon` would silently run id 0's core). A
+  `GovernedProxy` stores its id and resolves `beacon.implementation(id)`; a
+  single-contract set uses id 0 (e.g. `steel.BatchHard` = id 0).
+- **Adding an id is gated too.** `registerCore(id, impl, proof)` (id unset) is
+  gated by the beacon's **default structure's** `canSetStructure` — otherwise
+  adding an id would be an unguarded way to mint a new governable contract
+  under the beacon. A new id starts at the default structure: if the default is
+  `NullStructure` adding an id is a freeze by default; if it is a governance
+  structure, adding an id hands the contract to that governance.
 
 ### 4.3 The core rules (normative for every repo)
 
