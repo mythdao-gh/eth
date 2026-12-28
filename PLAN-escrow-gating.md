@@ -1,28 +1,26 @@
 # PLAN: common escrow, PPOI list wrapper, and wrapped escrows
 
-Status: **DRAFT v4 for review** · 2026-12-28 · scope: new package `eth/escrow`
-(`mythdao-gh/escrow`) + a full `mythos` migration (gas **and** liquidity escrow)
-+ every adapter migrated
+Status: **DRAFT v5 for review** · 2026-12-28 · scope: new package `eth/escrow`
+(`mythdao-gh/escrow`) + a full `mythos` migration (gas **and** liquidity) +
+every adapter migrated
 
-v4 (this revision) changes one thing, and it changes the shape:
+v5 (this revision) changes the liquidity surface:
 
-1. **Each contract holds its own escrow.** There is **no shared vault**. The
-   `IEscrow` interface is a *mixin* (`EscrowCore`/`EscrowLib`) that a contract
-   embeds, so its escrow state lives in its own namespaced (ERC-7201) slot and
-   its balances are its own. A "shared" piece is only the interface, the
-   condition/wrapper contracts, and the conformance suite — never a vault
-   holding other contracts' money.
-2. **`mythos` has two escrow surfaces**, both migrate: the **gas escrow**
-   (`MythosCore` §7.1, keyed by peripheral) and the **liquidity pool custody**
-   (`LiquidityPeripheral`: deposits custody tokens in the peripheral, withdraws
-   pay them out, `migrate` moves them to a target instance). The second was not
-   in v1–v3.
+1. **Escrow is the method for the liquidity pool's deposits, withdrawals and
+   migrations.** `deposit` opens an escrow, `withdraw` settles it, `migrate`
+   settles one escrow into another — the pool's moves are `EscrowCore`
+   transitions, not a side ledger of its own.
+2. **`migrate` targets any escrow contract, not just other liquidity instances.**
+   The destination is any `IEscrow` (a liquidity pool, a hold, a wrapper); the
+   migration settles the source escrow and opens (or forwards the id of) the
+   destination escrow.
 
-The v2/v3 decisions still hold: a PPOI pass is a **list non-inclusion proof over
-public data**; a **stale list root fails closed**; `mythos` migrates **entirely**;
-the PPOI wrapper is **shared** and **encapsulates the check logic**; the gate
-system stays removed — gating is **wrapped escrows** + **optional sender
-allowlists**.
+v4's decisions still hold: **each contract holds its own escrow** (no shared
+vault, `EscrowCore` embedded with a per-contract ERC-7201 slot); `mythos`
+migrates both surfaces (gas and liquidity); PPOI is a **list non-inclusion proof
+over public data**; a **stale list root fails closed**; the PPOI wrapper is
+**shared** and **encapsulates the check logic**; the gate system is removed —
+gating is **wrapped escrows** + **optional sender allowlists**.
 
 ---
 
@@ -33,7 +31,7 @@ allowlists**.
 | where | what | keying | operations |
 | --- | --- | --- | --- |
 | `mythos/src/MythosCore.sol` §7.1 | **gas escrow** (wrapped-ETH `MythGas`) | `msg.sender` = the peripheral | `escrowBudget(amount, payer)` pulls `transferFrom(payer→core)`; `chargeGas(amount)` = partial draw (`spentOf += amount`); `settleGas()` pays `spent → gasRecipient`, `escrow − spent → payer`; views `escrowOf/spentOf/payerOf/gasRecipient/gasToken` |
-| `mythos/src/liquidity/LiquidityPeripheral.sol` | **liquidity pool custody** (ERC-20 reserves) | `token` per pool; `(token, user)` per share balance | `deposit` pulls `transferFrom(user, peripheral, amount)` and mints shares; `withdraw` pays `transfer(user, amount)`; `migrate` moves `transfer(target, amount)` to another instance. Custody is `balanceOf(peripheral)`, accounted by a **virtual ledger** (transparent tree: `reserve[token]`, `totalShares[token]`, `shareBalance[token,user]`) |
+| `mythos/src/liquidity/LiquidityPeripheral.sol` | **liquidity pool custody** (ERC-20 reserves) | `token` per pool; `(token, user)` per share balance | `deposit` pulls `transferFrom(user, peripheral, amount)` and mints shares; `withdraw` pays `transfer(user, amount)`; `migrate` moves `transfer(target, amount)` to another instance. Custody is `balanceOf(peripheral)`, accounted by a **virtual ledger** (transparent tree: `reserve[token]`, `totalShares[token]`, `shareBalance[token,user]`) — today the moves are inline, not escrow transitions |
 | `eth/attest/src/LeanProofRegistry.sol` | task escrow (native ETH) | `taskId` | `openTask{value}`, `claim` pays `author` when the hub attests + export available, `refund` after `deadline` |
 | `eth/markets/src/Resolver.sol` | stake escrow | `(roundId, voter)` | `vote` pulls `transferFrom`, `claim` pays out (escrow + reward) |
 | `eth/governance` | escrow-adjacent: `AuthVote` + `AuthToken` EIP-3009 | — | signed, relayed, replay-windowed |
@@ -42,14 +40,16 @@ Five shapes, no shared seam: two hold native ETH, three are ERC-20; one is a
 *meter* (mythos gas: draw-as-you-go), one is a *pool* (mythos liquidity: custody
 + shares), three are *holds* (all-or-nothing at settlement).
 
-**The liquidity one is different in kind**, and v4 has to say so: a pool is not
-a per-user escrow that settles to a payee. The depositor's tokens are *custodied
-by the peripheral* and their claim is a **share balance** in the virtual ledger
-(withdraw computes `shares * reserve / totalShares`; the reserve is the pool's
-accounting of what it holds). The escrow framing still applies — the peripheral
-"holds funds for the depositor, under a condition (the share ledger), until the
-depositor withdraws or migrates" — but the *release* is a share redemption, not
-a fixed-amount payout. §2.4 and §5 say how the same `IEscrow` seam covers it.
+**The liquidity one is a pool, and v5 makes escrow its method** (was: custody
+left inline in v4). The depositor's tokens are *custodied by the peripheral* and
+their claim is a **share balance** in the virtual ledger (withdraw computes
+`shares * reserve / totalShares`; the reserve is the pool's accounting of what
+it holds). v5 says: the same `EscrowCore` seam the gas escrow uses also carries
+the pool's moves — `deposit` **opens** an escrow, `withdraw` **settles** it,
+`migrate` **settles the source escrow and opens a destination escrow in any
+`IEscrow` contract** (not only another liquidity instance). The share ledger is
+the *amount* derivation (a redemption), the escrow is the *transition*. §2.4 and
+§5 spell it out.
 
 ### 0.2 The compliance/list layer (what "PPOI" means here)
 
@@ -111,10 +111,11 @@ proof-of-innocence check over a list anyone can publish.
 
 - **R-1 — one escrow interface, each contract its own escrow.** A Solidity seam
   covers *fund → hold → (draw) → settle-or-refund* for native ETH and ERC-20,
-  for the *meter* case (mythos gas), the *pool* case (mythos liquidity), and the
-  *hold* case (attest, markets). **No shared vault**: the interface is embedded
+  for the *meter* case (mythos gas), the *pool* case (mythos liquidity — v5
+  makes escrow the method for its deposit/withdraw/migrate), and the *hold* case
+  (attest, markets). **No shared vault**: the interface is embedded
   (`EscrowCore`), so each contract's escrow state sits in its own ERC-7201 slot
-  and its balances are its own.
+  and its balances are its own. `migrate` may target **any** `IEscrow`.
 - **R-2 — a PPOI list wrapper.** It offers funded actions — `send`, `approve`,
   `escrow` — and executes one only if the payer passes a **list non-inclusion
   proof**; otherwise the funds are returned. On pass it either **sends/approves**
@@ -227,8 +228,9 @@ Each embedder keeps its own balances and its own accounting, in its own storage:
 - `mythos` gas: the `MythGas` balance the browser sees as `escrowOf` stays at
   `MythosCore`'s address (it is the core's own escrow); the *state* (amount,
   drawn, payer) moves into the core's own escrow slot.
-- `mythos` liquidity: the peripheral holds the tokens (as today); the escrow slot
-  drives the release (withdraw/migrate) — §2.4.
+- `mythos` liquidity: the peripheral holds the tokens (as today) and the escrow
+  slot carries the moves — `deposit` opens, `withdraw` settles, `migrate`
+  settles the source and opens a destination in **any** `IEscrow` — §2.4.
 
 Nothing is pooled across contracts: `IEscrow` is a **shape** plus an embeddable
 `EscrowCore`, not a destination address. A wrapper that needs to *hold* funds
@@ -255,31 +257,47 @@ v1–v3 put all escrow state in one `EscrowVault` core. That is removed:
 The conformance suite is therefore a suite over an **interface**, run against
 each embedder, not against a reference deployment.
 
-### 2.4 Pool custody vs an escrow (the liquidity case)
+### 2.4 The liquidity pool — escrow is the method (v5)
 
-`LiquidityPeripheral` is a *pool*, not a hold, and the plan does not pretend
-otherwise. What it shares with the escrow interface:
+`LiquidityPeripheral` is a *pool*, and v5 makes **escrow the method for its
+moves**: deposits, withdrawals and migrations are `EscrowCore` transitions, the
+same seam the gas escrow and the holds use.
 
-- **Custody in the contract's own balance** — unchanged (tokens sit at the
-  peripheral; the ledger is the transparent tree's `reserve`/`shareBalance`).
-- **A condition on release** — the release is `withdraw(shares)` (a share
-  redemption, `shares * reserve / totalShares`) or `migrate(target, …)` (move the
-  position). Both are "release on a condition" (`shares ≥ redeemed`,
-  `reserve ≥ payout`, target's roots verify) — the condition is *in-circuit*
-  (the DSL block), not an `IEscrowCondition` address.
-- **So the migration is**: the pool's custody/ledger stays exactly where it is
-  (it is the pool's own business), and the *one* thing the escrow protocol adds
-  is the same **sender admission** (an optional allowlist of who may deposit —
-  a wrapper can be the only legal depositor) and the accounting invariants in the
-  shared conformance suite (custody ≥ reserve, shares sum to `totalShares`, a
-  release cannot exceed the reserve). A pooled `IEscrow` "escrow per depositor"
-  would fork the ledger in two and is **not** what the liquidity peripheral
-  becomes: **the pool is its own escrow** — the peripheral is the contract that
-  holds the funds for depositors, and its claim is the share balance.
+| move | escrow transition | amount |
+| --- | --- | --- |
+| `deposit(token, amount, witness, budget)` | **open** an escrow (`payer` = depositor, `payee` = the pool's reserve, `spender` = 0, `partial` = false, `deadline` = 0) — the funds the depositor put in are an escrow the pool holds | `amount` |
+| `withdraw(token, shares, witness, budget)` | **settle** the depositor's escrow to the depositor — the redemption | `shares * reserve / totalShares` |
+| `migrate(token, shares, target, dstAccount, …)` | **settle** the source escrow and **open** a destination escrow in `target` | the redeemed amount (source) / the migrated amount (destination) |
 
-This is the "each contract holds its own escrow" decision applied to the pool:
-the liquidity peripheral *is* an escrow-like custodian, and the shared piece is
-the **sender allowlist** + the conformance invariants, not a vault.
+So the pool is *its own escrow holder* (v4's "each contract holds its own
+escrow"): the peripheral holds the tokens in its own balance and its own escrow
+slot (`mythdao.escrow.mythos.liquidity.v1`), and the transparent ledger supplies
+the **amount** (share math) while the escrow supplies the **transition** —
+`reserve[token]`, `totalShares[token]`, `shareBalance[token,user]` stay the
+ledger of *who is owed what*, and the escrow's `amount`/`drawn`/`status` is the
+*transition* record.
+
+**`migrate` targets any escrow contract.** In v4 it was implicitly another
+`LiquidityPeripheral` instance (`transfer(target, amount)` where `target` was
+"another instance of the same contract"). In v5 the destination is **any
+`IEscrow`**: a liquidity pool, a hold (an escrow a downstream system owns), a
+wrapper. `migrate` settles the source escrow for the redeeming amount and then
+**opens a destination escrow in `target`** — `target.open(dstId, terms,
+dstAccount, amount)` (the ID is caller-chosen or derived from the source id; `dstAccount` is the destination
+beneficiary) — or, when the target is a wrapper that only accepts a funded
+action, calls that wrapper's `escrow`/`escrowOnBehalf`. The single requirement
+on the destination is that it answers `IEscrow` (or a wrapper); nothing about it
+needs to be a liquidity instance.
+
+**Unchanged for the depositor**: the entry points (`deposit`, `withdraw`,
+`migrate`, the `Resume` forms) keep their names and signatures; the DSL blocks
+stay the computation; the budget/gas path is the gas escrow (§2.3 of v1, now
+`EscrowCore`). **What changes**: the move is an escrow transition (escrowed
+state + a `settle`/`open` pair) rather than inline `transferFrom`/`transfer`,
+and the liquidity slot carries it.
+
+**Sender admission**: the pool's `deposit` uses the same optional allowlist
+(§4), so a PPOI wrapper can be the only legal depositor.
 
 ---
 
@@ -403,7 +421,7 @@ the conditions, and the conformance suite.
 | consumer | escrow id | how it migrates |
 | --- | --- | --- |
 | `mythos` (`MythosCore` gas escrow) | `bytes32(uint256(uint160(peripheral)))` | **full migration**: escrow state leaves `MythosCore`'s `Layout` for the core's own escrow slot (§2.1 table); `escrowBudget`/`chargeGas`/`settleGas`/views become forwarders to `EscrowCore.open`/`draw`/`settle`/`escrowState`; `MythosLibrary` and peripherals unchanged; `escrowStateOf` added |
-| `mythos` (liquidity pool custody) | per-pool (`token`), per-user share claim | **the pool is its own escrow** (§2.4): custody/ledger unchanged (the transparent tree); the shared piece added is the **sender allowlist on `deposit`** (so the PPOI wrapper can be the only legal depositor) + the conformance invariants (custody ≥ reserve, shares sum, release ≤ reserve). Not converted into per-depositor escrow records |
+| `mythos` (liquidity pool) | per-pool (`token`), per-user share claim | **escrow is the method** (§2.4): `deposit` = **open**, `withdraw` = **settle**, `migrate` = **settle the source escrow and open a destination escrow in any `IEscrow`** (not only another liquidity instance); the transparent ledger supplies the amount, the escrow the transition; the peripheral's own slot (`mythdao.escrow.mythos.liquidity.v1`); sender allowlist on `deposit` (the PPOI wrapper can be the only legal depositor) |
 | `attest` (`LeanProofRegistry`) | the `taskId` | `openTask` → `EscrowCore.open(taskId, {token: 0, payee: author, condition: the existing attestation condition, deadline, partial: false, spender: 0}, msg.sender, msg.value)`; `claim` → `settle(taskId, proof)`; `refund` → `refund(taskId)`; `taskOf` reads `escrowState` |
 | `markets` (`Resolver` stake escrow) | `keccak256(abi.encode(roundId, voter))` | `vote` → `open(id, {token: stakeToken, payee: voter, condition: 0, deadline: roundEnd, partial: false, spender: 0}, voter, stake)`; `claimTo` → `settle(id, "")`; `escrowOf` reads the state |
 | `escrow` itself | — | ships `IEscrow`, `EscrowCore`, `IEscrowCondition`, `SenderPolicy`, the conformance suite, and the PPOI pieces — **no vault** |
@@ -431,7 +449,7 @@ embedder — there is no reference deployment to point it at.
 | repo | change | note |
 | --- | --- | --- |
 | `eth/escrow` (new, `mythdao-gh/escrow`) | the package: `IEscrow`, `EscrowCore` (embeddable, per-embedder slot), `IEscrowCondition`, `EscrowTerms`, `EscrowState`, `SenderPolicy`, `PpoiListRegistry`/`PpoiListCondition`/`Sha256ListCommitment`, `PpoiFundsWrapper` (`send`/`approve`/`escrow`/`escrowOnBehalf`), conformance suite, `spec/SPEC-escrow-gating.md`, `lib/governance` submodule pin | **no vault**; `governance` reused, not copied; `out/`/`cache/` untracked from day one |
-| `mythos` (t-7e8e) | **both surfaces migrate**: gas escrow state → the core's own escrow slot (gas surface as forwarders, `escrowStateOf`); liquidity pool keeps its custody/ledger and gains the sender allowlist on `deposit` | two namespaces (`mythdao.escrow.mythos.core.v1`, `mythdao.escrow.mythos.liquidity.v1`); `MythosLibrary` and peripherals unchanged; conformance green for both |
+| `mythos` (t-7e8e) | **both surfaces migrate**: gas escrow state → the core's own escrow slot (gas surface as forwarders, `escrowStateOf`); liquidity pool: **escrow is the method** — `deposit` opens, `withdraw` settles, `migrate` settles the source and opens a destination in **any `IEscrow`**; sender allowlist on `deposit` | two namespaces (`mythdao.escrow.mythos.core.v1`, `mythdao.escrow.mythos.liquidity.v1`); `MythosLibrary` and peripherals unchanged; conformance green for both |
 | `eth/attest` | `LeanProofRegistry` **migrates** (taskId-keyed, own slot; the existing attestation check becomes the escrow condition) | `claim`/`refund` become `settle`/`refund` forwarders |
 | `eth/markets` | `Resolver` stake escrow **migrates** (`keccak256(roundId, voter)`, own slot); `ResolverStake` already `AuthToken` | `vote`/`claimTo` become forwarders |
 | `corelay` (t-b371) | `PaymentGate` is *not* an escrow — a session grant, not a hold; unaffected | no escrow to migrate |
@@ -459,21 +477,24 @@ embedder — there is no reference deployment to point it at.
 
 ## 8. Link coordination
 
-- **t-7e8e (`mythos`)** — the migration now covers **both** surfaces: the gas
-  escrow (state → the core's own escrow slot; gas surface as forwarders;
-  `escrowStateOf`) and the liquidity pool (custody unchanged; add the sender
-  allowlist on `deposit` so the PPOI wrapper can be the only legal depositor; the
-  custody invariants in the conformance suite). `MythosLibrary` and peripherals
-  unchanged; the two escrow slots are in §2.1.
+- **t-7e8e (`mythos`)** — the migration covers **both** surfaces: the gas escrow
+  (state → the core's own escrow slot; gas surface as forwarders;
+  `escrowStateOf`) and the liquidity pool (**escrow is the method**: `deposit`
+  opens, `withdraw` settles, `migrate` settles the source and opens a
+  destination in **any `IEscrow`**, not just another liquidity instance; the
+  transparent ledger supplies the amount; sender allowlist on `deposit`).
+  `MythosLibrary` and peripherals unchanged; the two escrow slots are in §2.1.
 - **t-596f (`prawna`), t-0d1d (`steel-restole`), t-b371 (`corelay`), t-02d3
   (`blobvernance`)** — a notice that a new `eth/escrow` repo is coming with the
   `IEscrow` seam (embeddable, per-contract slot — no vault), the shared
   `PpoiFundsWrapper`, and the sender allowlist; the eth/* consumers (`attest`,
   `markets`) migrate in this plan; corelay's `PaymentGate` is not an escrow so
   it is unaffected.
-- **Coordination order**: publish the interface + conformance suite (E-1), then
-  mythos body of work (E-2 gas, E-3 liquidity), then attest + markets (E-4), then
-  the PPOI registry and the shared wrapper (P-1, P-2).
+- **Coordination order**: publish the interface + conformance suite (E-0), then
+  mythos body of work (E-1 gas, E-2 liquidity), then attest + markets (E-3), then
+  the PPOI registry and the shared wrapper (P-1, P-2). `IEscrow`'s interface has
+  to be final at E-0 because a liquidity `migrate` may target *any* `IEscrow`
+  contract (a foreign one), so the destination shape is a cross-repo contract.
 
 ---
 
@@ -483,14 +504,14 @@ embedder — there is no reference deployment to point it at.
 | --- | --- | --- |
 | E-0 | **`eth/escrow` package skeleton** — `IEscrow`, `EscrowCore` (embeddable, per-embedder slot), `IEscrowCondition`, `EscrowTerms`, `EscrowState`, `SenderPolicy`, native+ERC-20, partial draw/settle/refund, sender allowlist enforcement, authority seam, `SPEC-escrow-gating.md` | forge tests: open/refund; open/settle-with-condition; partial-draw accounting; deadline; native vs ERC-20 parity; unknown/duplicate ids; reverting condition → refund not block; enforced allowlist admits only listed senders, unset enforced allowlist admits nobody; per-embedder slot pin; the conformance suite green against a mock embedder |
 | E-1 | **mythos gas migration** — escrow state leaves `MythosCore` for the core's own escrow slot; `escrowBudget`/`chargeGas`/`settleGas`/views become forwarders; `escrowStateOf`; `MythosLibrary` and peripherals unchanged | mythos commit; no escrow fields in `MythosCore`'s layout; conformance suite + mythos's existing 68 forge tests green against the wired core; no second escrow remains |
-| E-2 | **mythos liquidity migration** — the pool keeps custody/ledger (its own escrow); the sender allowlist is enforced in `deposit`; the conformance invariants hold | mythos commit; `deposit` refuses a non-allowlisted sender when enforced; custody ≥ reserve, shares sum, release ≤ reserve asserted; existing liquidity tests green |
+| E-2 | **mythos liquidity migration** — escrow is the method for the pool: `deposit` opens, `withdraw` settles, `migrate` settles the source and opens a destination in **any `IEscrow`** (a pool, a hold, a wrapper); the ledger supplies the amount; sender allowlist enforced in `deposit` | mythos commit; `deposit` refuses a non-allowlisted sender when enforced; a migration into a *non-liquidity* `IEscrow` lands and its shares/amount are right; custody ≥ reserve, shares sum, release ≤ reserve asserted; existing liquidity tests green |
 | E-3 | **attest + markets migration** — `LeanProofRegistry` task escrow and `Resolver` stake escrow each to their own slot (their checks become escrow conditions; `claim`/`refund`/`vote`/`claimTo` become forwarders) | both repos' suites green; conformance suite green for both; `taskOf`/`escrowOf` read their own state |
 | P-1 | **`PpoiListRegistry`** — listKey → root/epoch/provider/updatedAt; provider-signed updates; governance-seam config; `Sha256ListCommitment` (identical construction to blobs', pinned cross-repo vectors); **stale root → fail closed** | forge tests: register/rotate; forged update refused; root verifies against the blobs vector; epoch rules; root older than `maxAge` → check `false` |
 | P-2 | **the condition and the shared wrapper** — `PpoiListCondition` (non-inclusion only) + `PpoiFundsWrapper` (`send`/`approve`/`escrow`/`escrowOnBehalf`), **one deployment shared across contracts**, check logic in the wrapper, check-before-move, `AuthToken` signature path | forge tests: pass on a clear subject; refuse on a denied one and leave funds untouched; `escrow` calls the target's own `open` with the PPOI condition attached; `escrowOnBehalf` returns the id opened in the target's escrow space; two different contracts routed through the *same* wrapper share one policy; missing/stale list → fail closed; forged non-inclusion witness refused |
 
 ---
 
-## 10. Decisions taken in v2/v3/v4 and remaining risks
+## 10. Decisions taken in v2/v3/v4/v5 and remaining risks
 
 **Decided (review, 2026-12-28):**
 
@@ -511,6 +532,10 @@ embedder — there is no reference deployment to point it at.
 - *Each contract holds its own escrow* (v4) — no shared vault; `IEscrow` is an
   embeddable seam with a per-contract ERC-7201 slot; the reusable part is the
   interface, the condition contracts, and the conformance suite.
+- *Escrow is the method for the liquidity pool's moves* (v5) — `deposit` opens,
+  `withdraw` settles, `migrate` settles the source and opens a destination in
+  **any `IEscrow`** (not only another liquidity instance); the transparent ledger
+  supplies the amount, the escrow the transition.
 
 **Still open:**
 
@@ -522,11 +547,18 @@ embedder — there is no reference deployment to point it at.
 - **Allowlist representation.** `address[]` (small) vs a committed root
   (`verifyOpening` membership, large) — the plan allows both; the default for a
   wrapper-only entry is a one-entry list.
-- **The liquidity pool's framing.** v4 treats the pool as *its own escrow*
-  (custody/ledger unchanged; the shared piece is the sender allowlist + the
-  conformance invariants). Confirm this is what "mythos also has escrow in its
-  liquidity system" meant, versus converting each depositor's share claim into an
-  `EscrowCore` record (which would fork the transparent ledger in two).
+- **Migrate's destination terms.** `migrate` opens a destination escrow in
+  *any* `IEscrow`; open questions: who names the destination id (caller-chosen
+  vs derived from the source id), and what `EscrowTerms` the destination gets
+  when it is a foreign contract that has its own defaults (the plan passes
+  `{payee: dstAccount, token, …}` and leaves `condition`/`deadline` to the
+  destination's own convention). A `condition` the destination attaches (e.g. a
+  PPOI condition) must not break the migration's settle.
+- **Pool ledger vs escrow record.** v5 keeps the transparent ledger as the
+  *amount* derivation (`shares * reserve / totalShares`) and the escrow as the
+  *transition*. Confirm the share claim itself stays a ledger entry (with the
+  escrow recording the deposit) rather than one escrow record per share
+  redemption.
 - **Resolver's per-voter keying** — `keccak256(roundId, voter)` is 2-D; the id is
   `bytes32`, so the migration composes the two (fine), but the `escrowOf` view
   must keep its ABI.
