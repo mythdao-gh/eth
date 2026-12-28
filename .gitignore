@@ -22,6 +22,8 @@ messaging/
 private-rail/
 railgun-vendor/
 wots/
+# new escrow package (2026-12-28)
+escrow/
 # retired monorepo
 utils/
 # workspace-local artifacts
