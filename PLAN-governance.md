@@ -1,7 +1,7 @@
 # PLAN: governance — signed votes, elected committees, and MultiBeacon-governed cores
 
-Status: **G-1 + G-5 implemented** (`eth/utils/governance` @ `8a4bf70`,
-`eth-utils`; `mythdao-gh/deploy` @ `01721c8`) · 2026-12-27 · scope: `eth` superproject + `eth-utils` + every repo
+Status: **G-1 + G-2 + G-5 implemented** (`eth/utils/governance` @ `8a4bf70`,
+`eth-utils`; `mythdao-gh/deploy` @ `01721c8`; `markets` @ `e88c4b8`) · 2026-12-27 · scope: `eth` superproject + `eth-utils` + every repo
 in the pi-link
 
 G-1 landed (34 forge + 3 JS tests, green): `MultiBeacon` (id => implementation;
@@ -741,7 +741,7 @@ storage-layout test per repo.
 | id | milestone | done when |
 |---|---|---|
 | G-1 ✅ | **`eth/utils/governance` package** (`MultiBeacon`, `GovernedProxy`, `IGovernanceStructure`, the structures `NullStructure`/`OwnedStructure`/`CommitteeStructure`/`FutarchyStructure`/`AuthorityStructure`, `BeaconRegistry`, `IGovernanceAuthority`/`OwnedAuthority`/`IGovernanceOwner`, `AuthVote`, `Committee`, `GovernanceExecutor`, `SPEC.md`) | forge tests: one beacon serving a set (ids, per-id + default structures), `setImplementation`/`setStructure` structure-gating (NullStructure never authorizes and can never be left), proxy init/upgrade, executor batch atomicity + replay, committee weighted threshold + roster-only-by-elector, AuthVote windows/nonces/1271; **`SPEC.md` defines the proof-input binding**: a decision/attestation over a proxy names `(beacon, id, implementation)` (or the implementation version) as public inputs, so a reader/proof that re-derives a view from calldata binds the code it ran against |
-| G-2 | **signed votes in `markets`** (`Event.depositBySig`, `Resolver.voteBySig`, `claimTo`, `AuthToken` repin) | a relayer submits a signed vote for an EOA and for a 1271 smart account; replay/expired refused; `forge test` green |
+| G-2 ✅ | **signed votes in `markets`** (`Event.depositBySig`, `Resolver.voteBySig`, `claimTo` + `cancelAuthorization`/`authorizationState`, `src/SignedVote.sol` EIP-712 domain+nonce, `lib/fakeable` repinned to the `AuthToken` commit, remapping `@gkgo-auth`) | landed `e88c4b8` in `markets`: 7 new tests (relayed deposit credits the signer; replay/expired/tampered/canceled refused; 1271 smart signer; resolution cutoff; relayed vote casts; `claimTo` pays a third-party address; wrong round/signer refused), 37/37 green |
 | G-3 | **committees elected by futarchy** (`Committee` + `GovernanceExecutor` + `FutarchyFactory`/`FutarchyDecision` batch) | a passed decision sets the roster; weighted signatures execute a tx; a weight change is a decision; a failed decision cannot execute |
 | G-4 | **futarchy branch merge** (blobvernance `FutarchyDecision`/`FutarchyFactory`/site readout onto `main` + the batch/signed-vote additions) | `markets` `forge test` + site e2e green on `main` |
 | G-5 ✅ | **deploy integration** (`governedProxy` primitive in `eth/deploy`; `governance` manifest `{name, beacon, id}` validated; `initCall` into the proxy ctor; `governanceId` = keccak256(utf8)) | landed `01721c8` in `mythdao-gh/deploy` (plan tests 19/19: CREATE2 prediction of the proxy initcode, beacon/id required, manifest validation, duplicate-id refusal, `${param}` beacon). Remaining: the anvil end-to-end for a governed proxy + `deploy check` reading the beacon slot/id/`implementation(id)`. Ordering rule recorded in the SPEC: `registerCore` first, then any `GovernedProxy` for that id (a proxy deploy against an unregistered id reverts `UnknownId`). |
