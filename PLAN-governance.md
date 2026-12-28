@@ -1,7 +1,21 @@
 # PLAN: governance — signed votes, elected committees, and MultiBeacon-governed cores
 
-Status: **plan, awaiting review** · 2026-12-27 · scope: `eth` superproject +
-`eth-utils` (new package) + every repo in the pi-link
+Status: **G-1 implemented** (`eth/utils/governance`, commit `553e7ad` of
+`eth-utils`) · 2026-12-27 · scope: `eth` superproject + `eth-utils` + every repo
+in the pi-link
+
+G-1 landed (34 forge + 3 JS tests, green): `MultiBeacon` (id => implementation;
+per-id + default structures; `registerCore` one-time + gated; `setStructure`
+gated by the current `structureOf(id)`; `implementation()` is id 0 only),
+`GovernedProxy` (beacon slot + id slot + atomic `initData`), the five structures
+(`NullStructure`, `OwnedStructure`, `CommitteeStructure`, `FutarchyStructure`,
+`AuthorityStructure`), `IGovernanceAuthority`/`OwnedAuthority`/
+`IGovernanceOwner`, `AuthVote` (EIP-712 vote + committee tx, 1271-uniform),
+`Committee` (weighted signers, `{signer, sig}` pairs), `GovernanceExecutor`
+(propose + execute after a pass), `BeaconRegistry`, `GovernedProxyFactory`, and
+`js/readGovernedProxy.js` (`readGovernedProxy`, `idOf`); `spec/SPEC-governance.md`
+is the normative document. Next: G-2 (signed votes in markets) + G-5 (deploy
+integration).
 
 Three changes to the futarchy/governance system, one architecture:
 
@@ -726,7 +740,7 @@ storage-layout test per repo.
 
 | id | milestone | done when |
 |---|---|---|
-| G-1 | **`eth/utils/governance` package** (`MultiBeacon`, `GovernedProxy`, `IGovernanceStructure`, the structures `NullStructure`/`OwnedStructure`/`CommitteeStructure`/`FutarchyStructure`/`AuthorityStructure`, `BeaconRegistry`, `IGovernanceAuthority`/`OwnedAuthority`/`IGovernanceOwner`, `AuthVote`, `Committee`, `GovernanceExecutor`, `SPEC.md`) | forge tests: one beacon serving a set (ids, per-id + default structures), `setImplementation`/`setStructure` structure-gating (NullStructure never authorizes and can never be left), proxy init/upgrade, executor batch atomicity + replay, committee weighted threshold + roster-only-by-elector, AuthVote windows/nonces/1271; **`SPEC.md` defines the proof-input binding**: a decision/attestation over a proxy names `(beacon, id, implementation)` (or the implementation version) as public inputs, so a reader/proof that re-derives a view from calldata binds the code it ran against |
+| G-1 ✅ | **`eth/utils/governance` package** (`MultiBeacon`, `GovernedProxy`, `IGovernanceStructure`, the structures `NullStructure`/`OwnedStructure`/`CommitteeStructure`/`FutarchyStructure`/`AuthorityStructure`, `BeaconRegistry`, `IGovernanceAuthority`/`OwnedAuthority`/`IGovernanceOwner`, `AuthVote`, `Committee`, `GovernanceExecutor`, `SPEC.md`) | forge tests: one beacon serving a set (ids, per-id + default structures), `setImplementation`/`setStructure` structure-gating (NullStructure never authorizes and can never be left), proxy init/upgrade, executor batch atomicity + replay, committee weighted threshold + roster-only-by-elector, AuthVote windows/nonces/1271; **`SPEC.md` defines the proof-input binding**: a decision/attestation over a proxy names `(beacon, id, implementation)` (or the implementation version) as public inputs, so a reader/proof that re-derives a view from calldata binds the code it ran against |
 | G-2 | **signed votes in `markets`** (`Event.depositBySig`, `Resolver.voteBySig`, `claimTo`, `AuthToken` repin) | a relayer submits a signed vote for an EOA and for a 1271 smart account; replay/expired refused; `forge test` green |
 | G-3 | **committees elected by futarchy** (`Committee` + `GovernanceExecutor` + `FutarchyFactory`/`FutarchyDecision` batch) | a passed decision sets the roster; weighted signatures execute a tx; a weight change is a decision; a failed decision cannot execute |
 | G-4 | **futarchy branch merge** (blobvernance `FutarchyDecision`/`FutarchyFactory`/site readout onto `main` + the batch/signed-vote additions) | `markets` `forge test` + site e2e green on `main` |
