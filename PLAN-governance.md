@@ -278,7 +278,9 @@ utils/governance/
   src/structures/CommitteeStructure.sol   weighted signatures (Committee, §3)
   src/structures/FutarchyStructure.sol    the executor after a passed decision (GovernanceExecutor)
   src/structures/AuthorityStructure.sol   IAuthorityModule-shaped predicate
+  src/IGovernedProxy.sol             read shape: beacon(), id() (the slot read a dApp verifies against)
   src/BeaconRegistry.sol             optional per-project registry: name => (beacon, id)
+  js/readGovernedProxy.js            the shared read-side helper: readGovernedProxy(provider, addr) -> {beacon, id, implementation}
   src/IGovernanceAuthority.sol       isAuthorized(core, caller, selector, data) + feeRecipient (the sc IAuthorityModule shape)
   src/IGovernanceOwner.sol           owner-shaped: execute(address to, bytes calldata data) (a FutarchyDecision is one with no adapter)
   src/OwnedAuthority.sol             multi-tenant: one owner per core (claim keyed by msg.sender)
@@ -306,8 +308,12 @@ interface IGovernanceStructure {
 }
 ```
 
-- **A beacon serves a set.** `MultiBeacon` maps `bytes32 id → implementation`
-  (id = `keccak256("project.Contract")`), so **several contracts share one
+- **A beacon serves a set.** `MultiBeacon` maps `bytes32 id → implementation`;
+  **the id string is pinned in SPEC.md: `keccak256(utf8("<repo>.<Contract>"))`**
+  (`blobvernance.DataRegistry`, `steel.BatchHard`, `markets.Event`, …; a
+  sub-family may use a path, `markets.futarchy.FutarchyDecision`), so the
+  deploy config, the dApp helper and every reader agree on the exact bytes.
+  Thus **several contracts share one
   beacon** and one governance decision can move the whole set (or one id). A
   `GovernedProxy` stores the beacon (ERC-1967 beacon slot) **and its id**; its
   fallback resolves `beacon.implementation(id)` and delegatecalls the core.
@@ -381,8 +387,12 @@ interface IGovernanceStructure {
    input, not a constant).
 6. **Verification is trustless by beacon.** A dApp/reader reads the ERC-1967
    beacon slot, the proxy's **id**, and `beacon.implementation(id)`, then
-   compares against the pinned core for the deployment (the pattern the markets
-   dApp already uses; one shared helper). Where a consumer attests or proves a
+   compares against the pinned core for the deployment. **One shared read
+   helper ships in the package** — Solidity `IGovernedProxy{beacon(), id()}` and
+   JS `readGovernedProxy(provider, addr) -> {beacon, id, implementation}` — so
+   no dApp hand-rolls the slot read and a plain (non-proxy) address answers
+   cleanly (markets' `verifyEvent` and the futarchy panel become its first
+   consumers). Where a consumer attests or proves a
    view (`resolveOf`, `grantOf`, …), the **beacon + id + implementation are
    public inputs** of the statement — "valid under impl X" is reproducible and an
    upgrade is an explicit, visible input change, not a silent re-interpretation
@@ -436,14 +446,14 @@ Each row is a PR in that repo; the shared package lands first (§8, G-1).
 |---|---|---|---|
 | `eth/markets` | `Event`, `OutcomeToken` | beacon proxies over `UpgradeableBeacon` | one `MultiBeacon` with ids `Event`, `OutcomeToken` (a set), `FutarchyStructure`/`CommitteeStructure`; `Event` core: add `depositBySig`, drop owner; `OutcomeToken` core unchanged |
 | `eth/markets` | `EventFactory`, `Resolver`, `ResolverStake`, `CreditsRegistry` | ERC-1967 proxies, `owner` | `GovernedProxy` + `MultiBeacon` (ids `EventFactory`, `Resolver`, `ResolverStake`, `CreditsRegistry`); cores drop `owner` (authority for config); `Resolver.voteBySig` + `claimTo`; `ResolverStake` repin to `eth/fakeable` (`AuthToken`) |
-| `eth/markets` (futarchy) | `FutarchyDecision`, `FutarchyFactory` | plain ctor (branch only) | `FutarchyDecision` core + `GovernedProxy` (id `FutarchyDecision`); `FutarchyFactory` plain (no governance); batch execution via `GovernanceExecutor`; additive PR to `myth/main` |
+| `eth/markets` (futarchy) | `FutarchyDecision`, `FutarchyFactory` | plain ctor (branch only) | `FutarchyDecision` core + `GovernedProxy` (id `markets.FutarchyDecision`) — `config()`'s ABI must stay identical (storage rewrite); `FutarchyFactory` plain (no governance); the futarchy panel verifies via `readGovernedProxy` (today it has no beacon read — must add it); batch execution via `GovernanceExecutor`; additive PR to `myth/main` |
 | `eth/fakeable` | `FakeableERC20` impls, `UpgradeableBeacon` | beacon proxy | `MultiBeacon` (id `FakeableERC20`); core unchanged (already permissionless); `FakeableFactory` unchanged |
 | `eth/sphinc-wallet` | `WalletProvider` (beacon) + `WalletProxy` | beacon proxy | `MultiBeacon` (id `Wallet`, structure = futarchy/committee); keep `salt = keccak256(pubkey)`; `Wallet` core stays user-owned |
 | `eth/autolift` | `Store` (beacon for Cells), `StoreProxy`, `FundingCore` | ERC-1967 + `ownable`, `Store` is an `IBeacon` | `Store` core + `MultiBeacon`; **keep** `implementation()` (Cell beacon surface) on the core (it becomes the MultiBeacon's id-0 answer); `FundingCore` core; `CellProxy` unchanged |
 | `eth/sc` | `ModularTokenCore` + modules | `PrimedForwarder` facade + `IAuthorityModule` | cores + `MultiBeacon` (a set: core + modules, ids `TokenCore`, `Module:*`); `authority` stays the seam (`GovernanceAuthority`'s governor = executor/committee); keep the forwarder address stable; `ChainConfig` etc. cores |
 | `eth/refuje` | `Refuje` + `RefujeProxy` | ERC-1967 UUPS-style, `OwnableUpgradeable` | core (no owner) + `MultiBeacon`; config via authority |
 | `eth/utils/auth`, `messaging` | `KeyRegistry`, `GroupRegistry` | plain, no owner | **not wrapped** (no governance surface — §4.3(1)); keep plain; if a governance surface is ever added it becomes a core + `GovernedProxy` with a `NullStructure` |
-| `eth/utils/attest` | `AttestationHub`, `AttestationGate`, verifiers | ctor owner (`setVerifier`) | hub core + `MultiBeacon` (id `Hub`, structure = futarchy/committee/authority); verifiers **plain** (stateless) |
+| `eth/utils/attest` | `AttestationHub` (only) | ctor owner (`setVerifier`), flat storage, no initializer | hub core + `MultiBeacon` (id `attest.AttestationHub`, structure `AuthorityStructure`/`FutarchyStructure` — `setVerifier` is a proof-backend swap); storage rewrite (ERC-7201 + initialize, `recordOf`-style ABI freeze where a struct is returned); **not wrapped**: `AttestationGate`, the verifiers (stateless) |
 | `eth/utils/flow` | `FlowDeflator`, `SteelFlowExecutor` | ctor args | cores + `MultiBeacon` (one set); ctor args → initialize |
 | `eth/utils/guard` | `CompartmentGuard` | ctor `admin` | core + `MultiBeacon`; `admin` → authority (`repair`/`registerModule`) |
 | `eth-utils` deploy | `Batcher` | plain | **exempt** (utility) |
@@ -453,7 +463,7 @@ Each row is a PR in that repo; the shared package lands first (§8, G-1).
 | mpmq | verifiers, accounts/signers | plain, all immutables | **all mpmq contracts not wrapped** (no governance surface — §4.3(1)): wallets are per-user (§4 — `MayoAccount`, `Mayo4337Account`, `MayoSafeSigner`, `MayoAuthorization`), verifiers are stateless proofs (wrapping would move the proven runtime bytes behind `beacon.implementation()` — the address→semantics link weakens — and turn compile-time `bool mayo5` parameter sets into storage); `MayoPrivateSigner`/`MayoNaysayer` excluded outright. If a stateful verifier ever needs governance, only `MayoStoredVerifier` / `MayoChunkedVerifier` with a `MultiBeacon` + ERC-7201 + atomic init + layout test — and for `MayoChunkedVerifier` **bind the beacon id + implementation into the session anchor** (`sessionId` includes `address(this)`; the accumulator is in proxy storage and a mid-session upgrade would change its meaning while the anchor still looks valid), like corelay's gate cache; `MayoStoredVerifier`'s cache is a pure memo (upgrade-safe) |
 | mythos | `MythosCore`, `MythosDecider`, peripherals | `admin` + immutables; `code[]` carriers | cores + `MultiBeacon` (a set: `MythosCore` + `MythosDecider` + peripherals); immutables → initialize; `admin` → authority (an `admin`-shaped gate or `isAuthorized`); **not wrapped**: `MythosInterp`, `MythosGas`, the `extcodecopy` carriers **and their delegatecall impls** (`LiquidityImplB0/B1`), and the admin-registered handlers (`EvmHandler`/`WarpHandler`/`ZkHandler` — migration = `setHandler`, not a beacon) |
 | gkgoat-worker | `CreativeGate`, `ModelManager`, `ModelWallet` | UUPS + `AccessControl` `owners[]`; custom CREATE2 | cores (roles stay for config) + `MultiBeacon` (a set: `CreativeGate` + `ModelManager`; structure = futarchy/committee); `ModelWallet` beacon-aware `predictWallet` + versioned salt (pre-funded counterfactuals keep their address); **CreativeGate's address must be preserved** (risc0 guest journals bind `gate`) — in-place shim through the existing UUPS slot like prawna, or explicit migrate+reconfig; **not wrapped**: `ShimSafeFactory`, `Shim` (dual-sig admins, no proxy), `DelegatedX402Payer` (one-shot per policy); `ModelWallet` stays a leaf (no governance); browser artifacts resolve `beacon.implementation(id)` |
-| blobvernance | `DataRegistry`, `AttestationHub`, `LeanProofRegistry` | ctor owner / dead owner; **no `transferOwnership` anywhere** | cores + `MultiBeacon` (a set: `DataRegistry` + `AttestationHub` + `LeanProofRegistry`; structure = futarchy/committee; the bootstrap authority is an initialize param — the lack of a handoff function is moot once `owner` is gone); `publish` **must stay directly callable** (reads `blobhash(i)` from the publishing tx — a relayer/committee envelope would read 0); `setScheme` is a live semantic upgrade over all records of that scheme (freeze `isBlobAnchored` into the record at publish if wanted); drop the dead `LeanProofRegistry.owner`; **not wrapped**: `KzgBlobScheme`/`MerkleCommitment`/`BlobLib` (stateless), `FutarchyFactory` (plain ctor factory) |
+| blobvernance | `DataRegistry` (only) | ctor owner, flat storage, **no initializers/namespaced storage**; **no `transferOwnership` anywhere** | **`DataRegistry`** core + `MultiBeacon` (id `blobvernance.DataRegistry`, structure `FutarchyStructure` — `setScheme`/`setHub` are the live upgrade surface); the core is a **storage rewrite** (flat vars + `Record` mapping → ERC-7201 + `initialize`, atomic with the proxy) — and **`recordOf`'s ABI must stay identical** (prawna's `IDataRegistryLike` reads the 8-field `Record`; freeze `blobAnchored` in a side mapping, not a new struct field); `publish` **must stay directly callable** (reads `blobhash(i)` from the publishing tx — a relayer/committee envelope would read 0); **not wrapped**: `LeanProofRegistry` (zero owner-gated functions after dropping the dead `owner`; `hub`/`checkerProgramId`/`dataRegistry` ctor-only, no setters ⇒ nothing to govern), `AttestationHub` (belongs to the utils/attest beacon — a contract lives on **one** beacon, never two), `KzgBlobScheme`/`MerkleCommitment`/`BlobLib` (stateless), `FutarchyFactory` (plain ctor factory) |
 | utils/account, utils/wots | shells, kernels, factories | permissionless, per-user | **out of scope for governance** (the user's choice, not governance) |
 
 ---
@@ -709,6 +719,17 @@ overlap once G-5 lands; G-8 starts with the terminals that replied).
   mythos's 5, mpmq's `keyHash`/`safe`/`entryPoint`). The migration must freeze storage layouts per
   core and add a layout test; a per-proxy `initialize` must be atomic with the
   proxy deploy (the `Batcher`'s `initCall`).
+- **"Core" is a storage rewrite, not a wrapper.** The blobvernance contracts
+  (`DataRegistry`, `AttestationHub`) are flat-storage constructor contracts
+  with no initializer and no namespaced storage: converting them to ERC-7201 +
+  `initialize(...)` is a per-contract refactor, and any struct returned by a
+  view (`recordOf`'s 8-field `Record`, `FutarchyDecision.config()`) must keep a
+  **byte-identical ABI** across the rewrite (prawna reads `recordOf` as a
+  struct). Size G-8 PRs accordingly.
+- **A contract lives on one beacon.** An id is unique per beacon, but two
+  beacons must never both claim a contract (`AttestationHub` is a utils/attest
+  contract; blobvernance's beacon carries only its own `DataRegistry`). The
+  `BeaconRegistry` records the one place each contract's id lives.
 - **A missed initializer is an open door.** Constructor logic does not run
   behind a proxy. corelay's `PaymentGate` sets `_owner = msg.sender` **and**
   `price = 0.001 ether` in its constructor — behind a proxy with a batched
