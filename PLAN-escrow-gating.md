@@ -1,6 +1,6 @@
 # PLAN: common escrow, a PPOI list condition, and escrow wrappers
 
-Status: **DRAFT v8 for review** · 2026-12-28 · scope: new package `eth/escrow`
+Status: **IMPLEMENTED — E-0, E-3 landed; E-1/E-2 mythos with t-7e8e** · 2026-12-28 · scope: new package `eth/escrow`
 (`mythdao-gh/escrow`) + a full `mythos` migration (gas **and** liquidity) +
 every adapter migrated
 
@@ -647,3 +647,49 @@ embedder — there is no reference deployment to point it at.
 - **Cost of non-inclusion.** A Merkle non-inclusion opening is `O(log n)` sha256
   hashes (~12–15 for a sanctions list). Fine per action; a batched path is
   additive.
+
+---
+
+## 11. Implementation log
+
+- **E-0 ✅ landed** — `mythdao-gh/escrow` created, `eth/escrow`:
+  `src/escrow/IEscrow.sol` (`IEscrow`, `IEscrowCondition`, `EscrowTerms`,
+  `EscrowState`, `SenderPolicy`), `src/escrow/EscrowCore.sol` (embeddable,
+  per-embedder ERC-7201 namespace, native+ERC-20, partial draw, sender allowlist,
+  the shared sha256 balanced verifier), `src/escrow/PpoiEscrow.sol` (an ordinary
+  escrow whose condition is PPOI), `src/ppoi/PpoiListRegistry.sol` (provider-signed
+  lists, governance-seam config), `src/ppoi/Sha256ListCommitment.sol` (identical
+  to blobs' `MerkleCommitment`; membership + sorted non-inclusion),
+  `src/ppoi/PpoiListCondition.sol` (non-inclusion only, stale/missing → fail
+  closed), `test/Conformance.sol` + `test/EscrowCore.t.sol` (14), `test/Ppoi.t.sol`
+  (10), `test/Sha256ListCommitment.t.sol` (5); `spec/SPEC-escrow-gating.md`,
+  `README.md`; `lib/governance` pinned `1410593`, `lib/forge-std` pinned
+  `bd8c870`. **29 forge tests green.** NOTE: `EscrowCore` settled details found
+  during adoption: no broad `receive()` (so a contract embedding it keeps its
+  own plain-address type), `_open`/`_settle`/`_refund`/`_escrowState` are
+  `internal` for embedders, settling to the contract itself is a no-op, and
+  `_open` takes `memory` terms.
+- **E-3 (attest) ✅ landed** — `attest` @ `be9a10c`: `LeanProofRegistry` is an
+  `EscrowCore` in its own slot (`mythdao.escrow.attest.leanProofRegistry.v1`,
+  pinned); `openTask` opens (id = taskId, payee = author, condition = the
+  contract's own `isSatisfied` attestation check); `claim` → `_settle`;
+  `refundTask` → `_refund` (renamed from `refund` — the base owns `refund`);
+  `taskOf` keeps the pinned data, `escrowState(taskId)` the funds/lifecycle.
+  **34 forge tests green** (15 LeanProofRegistry + 19 others). `lib/escrow`
+  pinned at the then-HEAD.
+- **E-3 (markets) ✅ landed** — `markets` @ `fcf5801`: `Resolver` is an
+  `EscrowCore` in its own slot (`mythdao.escrow.markets.resolver.v1`, pinned);
+  `vote`/`voteBySig` open a stake escrow (id = `keccak256(abi.encode(rid, voter,
+  seq))`, token = stakeToken, payee = the resolver); re-vote settles the old
+  escrow and opens a fresh one; `_claim` settles the stake escrow then pays the
+  computed `stake ± slash ± reward` to `to`. **56 forge tests green** (55 +
+  the slot pin). `lib/escrow` pinned at `714d34e`.
+- **E-1 / E-2 (mythos gas + liquidity) — with t-7e8e**, interface + both slots
+  sent (`mythdao.escrow.mythos.core.v1` = `0xdbd60701…d000`,
+  `mythdao.escrow.mythos.liquidity.v1` = `0x428f6d7f…6900`); they must run the
+  conformance suite and keep their 68 forge tests green.
+- **P-1 / P-2 ✅ landed** (in E-0): the registry, the commitment, the condition
+  and `PpoiEscrow` are in the package and tested (10 tests: list publish,
+  provider signature, forged update refused, pass for a clear subject, refuse a
+  flagged subject, stale root fail closed, missing list fail closed, escrow
+  settles on pass, refunds on fail, sender allowlist).
