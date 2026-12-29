@@ -744,3 +744,49 @@ environment and no `deploy-state` exists anywhere in the workspace, so the
 deploy cannot start until a signer is provided (the plan's `planCreateXSet` +
 `canonical deploy` are ready; addresses are permissionless and deterministic
 once the salt set is fixed).
+
+### C-2 — the signer-free plan, verified (2026-12-29, deploy @ `277b314`)
+
+No funded deployer exists on the mythos side either (checked: no `DEPLOY_KEY` /
+`PRIVATE_KEY` / `DEPLOY_MNEMONIC`, empty `~/.foundry/keystores`, no `.env`, no
+`deploy-state/` anywhere). The broadcast is therefore a user decision — and the
+scale is real: **40 external txs per chain × 6 chains = 240 txs**, ~141.4M gas
+per chain (~848M gas total).
+
+**The signer-free half is done**: `canonical-plan-5f6b89a.json`, produced by
+`src/canonical-plan.js` from the build output, holds the deterministic plan —
+one row per CreateX CREATE3 deployment (`name`, profile-scoped `label`,
+permissionless `salt`, `predicted`), the entry's initcode hash and size, and the
+two set roots. Verified independently here:
+
+| item | value | check |
+| --- | --- | --- |
+| salt form | every one of 40 rows | `isPermissionlessSalt` true; `predictCreateXCreate3` reproduces each `predicted` (0 mismatches) |
+| chain independence | entry `0x0938CBe39656a4589C1Ae9186cf39f2354F8c956` | same on chain 1 and 42161 |
+| entry initcode | 15,771 B | rebuilt from `entry-creation.bin` + `abi.encode(address[],address,address)` matches the plan's size exactly (≤ EIP-3860 49,152) |
+| ctor ABI | `CompiledTerminalVerifier(address[] modules, address whir, address closing)` | read from the generated source: matches; args rebuild + decode round-trips (37 kernels, whir, closing) |
+| setRootKernels | `0x2e0154f3e52c89639dc8f84c0ad64e7b5165df9eb42ed8017a343fbb9ccf08da` | recomputed from `native.json` code hashes + predicted addresses = match |
+| whir / closing runtime | `0x52ff7d96…91f1` / `0xf8f6475c…7ca2` | keccak of the artifact runtimes = `native.json`'s `approved_whir_runtime_hash` / `closing_module_runtime_hash` |
+
+`40` external creations are the 37 kernels + WHIR tail + closing + entry; the
+other 3 of `measure.py`'s 43 (kernel table, proof-cache module, native closing
+driver) are created inside the entry/closing constructors, so they are not
+separate txs.
+
+**Two design points settled by this round**:
+1. **Salt labels are profile-scoped** (`ziren@5f6b89a:<name>`), not the bare
+   contract name — a bare name would let a second profile's module of the same
+   name derive the same salt and hit the same address, where CreateX refuses to
+   deploy twice. `permissionlessSaltFor` now derives from
+   `keccak256("mythdao.deploy.canonical.v1:<label>:<i>")` with a label that
+   includes the rev, and a test asserts two revs give different salts. This
+   **changed every address** relative to the earlier plan (the entry moved
+   `0xe38d6217…a0` → `0x0938CBe3…56`), which is why it had to be decided now.
+2. **The entry's ctor encoding is the ABI-standard one** —
+   `AbiCoder.encode(["address[]","address","address"], [kernels, whir, closing])`
+   — confirmed against the generated `CompiledTerminalVerifier.sol` (the ctor
+   takes exactly those three) and the actual local deployment (measure.py
+   deployed the same shape successfully).
+
+The broadcast when a signer is provided: 40 `CreateX.deployCreate3` txs per
+chain in plan order (kernels → whir → closing → entry), then the registry entry.
