@@ -1,6 +1,6 @@
 # PLAN: one canonical deployment per stateless third-party contract
 
-Status: **IMPLEMENTING — C-1 landed; C-2 build + rehearsal + precompute DONE; C-3 wired counterfactually (the address is pinned in attest and mythos, the check fails closed); the six-chain broadcast (funded signer) is deferred — 800M gas is a lot, so nothing waits on it**
+Status: **READY, awaiting the broadcast — C-1 landed; C-2 build + rehearsal + precompute DONE; C-3 wired counterfactually in attest and mythos (address pinned, guards in place, check fails closed). The six-chain broadcast (a funded signer, ~848M gas) is the only open item and nothing waits on it.**
 
 Open action for the user: the broadcast — 240 txs, ~848M gas across 1/8453/42161/11155111/84532/421614, from a funded signer. Everything else is ready and verified. Command:
 `node src/canonical-deploy.js canonical-plan-5f6b89a.json --build "/Volumes/Large Files/ziren-build/canonical-profile-5f6b89a/build" --chain <id>` (per chain), then write the registry entry from `registryEntryFromPlan`. · 2026-12-28 · scope: `eth/deploy` (a registry of
