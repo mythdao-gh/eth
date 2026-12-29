@@ -1,6 +1,6 @@
 # PLAN: one canonical deployment per stateless third-party contract
 
-Status: **IMPLEMENTING — C-1 landed; C-2 code side ready, build+deploy blocked on the Ziren profile build** · 2026-12-28 · scope: `eth/deploy` (a registry of
+Status: **IMPLEMENTING — C-1 landed; C-2 blocked on the Ziren-revision alignment decision (§3.1)** · 2026-12-28 · scope: `eth/deploy` (a registry of
 canonical deployments), the link's deploy specs, and the research record
 (incorporated: mythos + blobvernance review, and Tacit's deployment — §4.3)
 
@@ -67,7 +67,8 @@ The registry record (in `eth/deploy`, `canonical.json`, one file checked in):
       "kernelCount": 43,                     // terminal's own kernelCount() (read, not trusted from a list)
       "verifierHash": "0x…",                 // bytes4(VERIFIER_HASH) — the selector proofBytes must start with
       "profile": "compact_shrink_vk_<….bin>", // the build profile (a Ziren version, not a program)
-      "upstreamRev": "a9322c2",              // pinned Ziren revision
+      "upstreamRev": "5f6b89a",              // the pinned Ziren COMMIT (not the version string — see rule 4)
+      "recursionRoot": "0x00e57ad0…3cd5",    // vk_root baked into the verifier — identifies the profile
       "source": "ziren-shrink-verifier@a9322c2",
       "license": "MIT",
       "stateless": true,
@@ -128,6 +129,27 @@ Rules:
    per-consumer and is never a registry field** (attest's aggregator vkey
    `0x00a7da81…1e70` and mythos's guest vkey are different, and both stay in
    their own repos).
+
+   **Record the Ziren COMMIT and the RECURSION ROOT, not the version string**
+   (mythos review, second round, verified 2026-12-28). `ZKM_CIRCUIT_VERSION`
+   stayed `v2.2.0` across the commits that changed the recursion root
+   (`crates/core/machine/src/lib.rs` line 50 reads it from `CARGO_PKG_VERSION`),
+   so the version string does **not** identify the profile.
+   `compile-machine.py` compiles the recursion root in as a constant
+   (`for i,x in enumerate(b['recursion_root']): c.equal(pv[b['root_offset']+i], x)`),
+   and `crates/verifier/bn254-vk/vk_root.bin` is what it comes from:
+
+   | Ziren commit | `vk_root` (= recursion root) |
+   | --- | --- |
+   | `a9322c2` (attest pins this; 2.2.0) | `0x00ca66dc85e10a08ab54aec54f106e7b4ce30fb2e82f5f410b83fdc214fa28ac` |
+   | `7ab6a33` / `5f6b89a` (mythos pins `5f6b89a`) / `9015928` (v2.2.1) | `0x00e57ad05d9590202a6fad7018ae6b2a7a596262474ed35f60969bc842013cd5` |
+
+   The change is `6e3d303` "feat: prove Keccak-f by layered sumchecks (#646)".
+   A verifier built from one root **rejects** proofs produced under the other
+   (`WrongProgramVKey`-shaped), so `recursionRoot` is the registry field that
+   makes the profile identity checkable, not just declarative.
+   `verifierHash` = `keccak256(abi.encode(keccak256("ZIREN_COMPACT_SHRINK_KECCAK256_V2"),
+   verifierProgramHash))` also changes with the build; both are recorded.
 5. **`chainIds` means "usable there", not merely "deployed there"**
    (blobvernance review). A precompile-gated contract is plain bytecode and can
    be deployed on any EVM chain, but every call reverts where its precompile is
@@ -204,6 +226,44 @@ Three things to reconcile (they are the reason there are two copies today):
    `scripts/build-native.py` + `compile-machine.py` produce the set per profile;
    `eth/attest`'s README records the measured gas and attest's aggregator
    `programVKey` `0x00a7da8129a96e35b4dc920850114baed780d22f19b890a1717cb6f0edeb1e70`.
+
+### 3.1 Alignment blocker: two consumers, two recursion roots (found 2026-12-28)
+
+One canonical Ziren instance serves both consumers only if they are on the same
+Ziren build. Today they are not:
+
+| | Ziren pin | recursion root | where |
+| --- | --- | --- | --- |
+| `eth/attest` | `a9322c2` (2.2.0) | `0x00ca66dc…28ac` | 3 Cargo manifests (`attest-ziren-guest`, `attest-ziren-host` ×2, `attest-ziren-inner-guest`) |
+| `mythos` | `5f6b89a` (2.2.1) | `0x00e57ad0…3cd5` | `guest/host/Cargo.toml`; the guest crate is a **path** dep to `~/Code/3rdparty/Ziren` (checkout `9015928`) |
+| upstream `zkOP` (holds `compile-machine.py`) | `v2.2.1` tag = `2beec36` | `0x00e57ad0…3cd5` | `Cargo.toml` `zkm-* = tag "v2.2.1"` |
+
+**Verified on disk**: both roots are exactly as above (`git show <rev>:crates/verifier/bn254-vk/vk_root.bin`), the change is `6e3d303`, and the version string did not move.
+
+**The asymmetry**: the upstream generator matches the `5f6b89a` group, not
+attest's `a9322c2`. So building from the zkOP pin as-is produces a verifier that
+accepts **mythos** proofs and rejects **attest**'s (including the
+398,054-byte packet in `eth/attest/vectors/aggregate_shrink.bin`, and its
+measured 15.3M rigorous figure would not reproduce).
+
+**Options** (a single canonical instance requires picking one):
+
+- **(a) align on `5f6b89a` / `v2.2.1` — recommended.** mythos already there
+  (modulo pinning its path dep to a rev and recomputing its guest vkey; the
+  `zkm-zkvm` API is unchanged so no guest source change), the upstream generator
+  matches, and attest re-pins its three `zkm-*` deps (`a9322c2 → 5f6b89a`) and
+  re-measures its verify gas (15.3M was `a9322c2`; expect a small shift — still
+  needs to fit the 16.7M one-tx cap, must be measured).
+- **(b) align on `a9322c2`** — attest unchanged, mythos downgrades guest+host.
+  Worse: `5f6b89a` is newer and mythos's guest builds cleanly today.
+- **If both must live for a while**: **two canonical instances** — two entries
+  (`…@a9322c2`, `…@5f6b89a`) with different `codeHash`es, different
+  `recursionRoot` and different `verifierHash`; the registry already supports
+  multiple entries. That is a plan edit, not a blocker. It costs a second 141M-gas
+  set and the plan's "one copy" rule becomes "one per (Ziren build, chain)".
+
+**Decision needed before C-2's build starts** (the build is per profile: the 43
+run times and the root come out of one Ziren build).
 
 **Deliverable.** A canonical Ziren instance address in `eth/deploy/canonical.json`
 (with the (address, codeHash) `setRoot`/`setModules`/`kernelCount`/`verifierHash`/
@@ -563,3 +623,33 @@ entry (address, `codeHash`, `setRoot` over the 43 `(address, codeHash)` pairs,
 `setModules`, `kernelCount`, `verifierHash`, `profile`, `upstreamRev`) into
 `canonical.json`, then C-3 (attest adapter → `verifyProof`, mythos `ZkHandler`
 arg = the registry address).
+
+### C-2 — the alignment decision and the profile pin (2026-12-28, deploy @ `05ad2bc`)
+
+mythos answered: it has **no** generator inputs (`machine.json` / `marker*.json` /
+`whir-input.json` / `native.json` are nowhere on disk; only the guest ELF), so
+this side drives the whole `export_fixture prove` → `compile-machine.py` →
+`build-native.py` chain. The `zkmup` toolchain is present on this machine
+(`~/.zkm-toolchain`, 28 cores / 96 GiB).
+
+**The blocker is a revision split, not a build input** (§3.1). `attest` is on
+Ziren `a9322c2` (root `0x00ca66dc…`), `mythos` on `5f6b89a` (root
+`0x00e57ad0…`), and the upstream zkOP generator is on `v2.2.1` (= the `5f6b89a`
+group). Building from the pin that is actually on disk would produce a verifier
+that accepts mythos's proofs and rejects attest's. **A decision is needed**
+(recommendation: align on `5f6b89a` / `v2.2.1`; attest re-pins 3 deps and
+re-measures; mythos pins its path dep to a rev and recomputes the guest vkey).
+
+**Landed this round (`05ad2bc`)**:
+- the registry records the **Ziren commit** and `recursionRoot`; §2 rule 4 now
+  explains that the version string does not identify the profile
+  (`ZKM_CIRCUIT_VERSION` stayed `v2.2.0` across `6e3d303`);
+- **the profile is now checkable on chain**: `verifierProgramHash()` is readable,
+  so a set entry records it and `canonical check` asserts it (verified against
+  Tacit's entry: `0xb196a098…c4d13a3`). `VERIFIER_HASH` itself has no getter on
+  the compiled base (call reverts), so it stays build-recorded — with the
+  derivation recorded: `keccak256(abi.encode(keccak256("ZIREN_COMPACT_SHRINK_KECCAK256_V2"), verifierProgramHash))`.
+
+**Still needed before C-2 completes**: the alignment decision, then the build (one
+profile), `planCreateXSet` over the 43 artifacts, six-chain broadcast, and the
+registry entry. Nothing in C-1 changes.
