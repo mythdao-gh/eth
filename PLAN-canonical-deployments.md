@@ -1,6 +1,6 @@
 # PLAN: one canonical deployment per stateless third-party contract
 
-Status: **DRAFT v2 for review** · 2026-12-28 · scope: `eth/deploy` (a registry of
+Status: **IMPLEMENTING — C-1 landed (mythdao-gh/deploy @ d5a03d9)** · 2026-12-28 · scope: `eth/deploy` (a registry of
 canonical deployments), the link's deploy specs, and the research record
 (incorporated: mythos + blobvernance review, and Tacit's deployment — §4.3)
 
@@ -487,3 +487,41 @@ Still open:
   measured one-tx verify fits (15.3M < 16.7M), but a future profile may not; and
   streaming bakes the program key, so it would change the entry-per-program
   granularity (see §4.3).
+
+---
+
+## 9. Implementation log
+
+### C-1 — the registry + check (landed 2026-12-28, `mythdao-gh/deploy` @ `d5a03d9`)
+
+- `src/canonical.js` — the registry module: load/save (`canonical.json`,
+  `mythdao-deploy.canonical.v1`), `classifyCreateXSalt` / `isPermissionlessSalt`
+  (mirrors CreateX `_parseSalt`/`_guard`), `predictCreateXCreate3`,
+  `setRootOf` (keccak256 over `abi.encode(address, codeHash)` pairs),
+  `runsOnlyItself` (the EIP-7702 `0xef` + reachable
+  DELEGATECALL/CALLCODE/SELFDESTRUCT scan, following the EVM's reachability rule
+  through STOP), `stripMetadata`, `expectedCodeHash` (per-chain override),
+  `checkEntry` / `checkCanonical`, `usableOnChain` + `PRECOMPILE_CHAINS`,
+  `providerFor` (RPC fallback — `eth.llamarpc.com` began answering with a
+  Cloudflare challenge on 2026-12-29, the second URL in the chain table works).
+- `canonical.json` — four entries, all six chains, every value read from chain:
+  `multicall3` `0xcA11…CA11` (3808 B; **two** code hashes — Arbitrum Sepolia has a
+  different CBOR metadata trailer, per-chain `codeHashes`), `entrypoint.v0.7`
+  `0x0000000071727De22E5E9d8BAf0edAc6f37da032` (16035 B; `plainCode: false` — it
+  legitimately DELEGATECALLs), `factory.eip7997` `0x4e59…956C` (69 B),
+  `createx` `0xba5E…a5Ed` (11838 B, identical on all six).
+  Not recorded: Permit2 — six distinct runtimes (diff is not metadata), no
+  consumer today.
+- `canonical check` / `canonical list` CLI verbs; `node --test test/` = 40 passing
+  (17 new canonical tests, 23 existing).
+- **Cross-repo pins reproduced**: `setRootOf` on Tacit's mainnet kernel table
+  reproduces their pinned `code.ziren_kernels_hash`
+  `0x5bf1d0649598b8587c1782e670b180e75567dbee05f93dc8c9ac1c3f03d00528`, and the
+  CreateX salt classification reproduces their entry address
+  `0x000000000001a133bb85ca514d60ef5a62acbeea` from their salt — the construction
+  is validated against a real deployment, not just asserted.
+- Live result: `canonical check` = 24/24 rows `ok` across the six chains.
+- Also implemented ahead of C-2: the permissionless-salt refusal (`refused
+  (deployer-bound salt…)`), the set verification reading `kernelCount()` /
+  `kernels(i)` from the terminal itself and asserting each module's code hash at
+  that address, and `requires`/`usable`.
