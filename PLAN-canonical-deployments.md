@@ -721,3 +721,26 @@ change did not move the gas materially.
 `(address, codeHash)` pairs, setModules, kernelCount, verifierProgramHash,
 verifierHash, profile, upstreamRev, recursionRoot). The measured `verifierHash`
 and `verifierProgramHash` come from `native.json`/the entry artifact.
+
+### C-2 — the check validated against the real generated set (2026-12-29)
+
+The local Osaka deployment (anvil 18601) is a real 37-kernel set, so the
+registry's set verification was exercised against it, not just against Tacit's:
+`kernelCount()` = 37, `verifierProgramHash()` = `0x4ccbd8f3…f960` (= the build's
+`source_program_hash`), the entry runtime is 12,061 bytes with
+`keccak256(runtime)` `0xefcffa5013f0e670735dbd3eddcb69f7e64f4d8f4755831d557c04025421b563`,
+and `setRootOf` over the 37 `(address, codeHash)` pairs read from `kernels(i)`
+is `0xb315dc542feaf16cd9d472c8d0f7a7a17918b45c5c3cf7a6a1911f888fb116ea`.
+`checkEntry` on that entry returns **`ok`** — the check (getters + per-module
+code hash at that address + setRoot + plainCode scan + verifierProgramHash)
+works on a real generated terminal.
+
+Artifacts preserved: `/Volumes/Large Files/ziren-build/canonical-profile-5f6b89a/`
+(`build/` 12 MB, `proof/` 8.5 MB, `verification.json`).
+
+**The only remaining blocker for C-2 is the broadcast**: 43 txs (~141.4M gas) on
+each of the six chains from a funded signer. No deployer key is present in the
+environment and no `deploy-state` exists anywhere in the workspace, so the
+deploy cannot start until a signer is provided (the plan's `planCreateXSet` +
+`canonical deploy` are ready; addresses are permissionless and deterministic
+once the salt set is fixed).
