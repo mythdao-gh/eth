@@ -653,3 +653,38 @@ re-measures; mythos pins its path dep to a rev and recomputes the guest vkey).
 **Still needed before C-2 completes**: the alignment decision, then the build (one
 profile), `planCreateXSet` over the 43 artifacts, six-chain broadcast, and the
 registry entry. Nothing in C-1 changes.
+
+### C-2 — the build in progress: rev mismatch found and fixed (2026-12-28)
+
+Alignment decided: **Ziren `5f6b89a` (v2.2.1)**. mythos pinned its guest to a git
+dep at `5f6b89a` (mythos @ `a4a7561`) and published the two program keys (both on
+the same rev, so **one** profile serves both):
+`mythos-guest` `0x009bc9f41223121d62760659639811ecf8c90775af34261f6ac8ed47459e84c4`,
+`batch` `0x005ae3ee348850071ae4c39faf45ed35cd63cb84a12161d9ca6390cc4a32ff22`.
+They stay per-consumer and are never registry fields.
+
+The build chain, driven here (toolchain `~/.zkm-toolchain` present; the
+`ziren-metis` target dir lives on the external volume — `CARGO_TARGET_DIR`, 132
+GiB free — because the root volume has ~10 GiB):
+
+1. **fixture**: mythos ships no `program/regs/witness` files, so a test in
+   mythos's crate emits a minimal valid triple (`emit_guest_fixture`, an empty
+   program — the guest executes it in 346,263 cycles); mythos @ `1511a24`.
+2. **compressed proof**: mythos's host gained an `export` mode writing
+   `proof.bin` (270,919 B) + `public_values.bin` (416 B) in the layout
+   `export_fixture shrink` reads — before, its `prove` mode wrote only a
+   `proof.bin` in SDK form and printed the public values.
+3. **shrink**: `export_fixture shrink` from a zkOP checkout.
+
+**Found and fixed**: that checkout pins Ziren `7ab6a33` (its `Cargo.toml`), which
+is *not* `5f6b89a` — and the two differ in the core machine
+(`crates/core/machine/src/lib.rs`, `memory/global.rs` 204 lines,
+`programs.rs`), i.e. a vk-changing difference. The shrink under `7ab6a33` thus
+produced a proof the native verifier rejected: `Invalid public values: shrink
+application binding` (`crates/prover/src/shrink/compact.rs:305`, comparing
+`pv.zkm_vk_digest != application_vk.hash_koalabear()`), after 45 min of work.
+
+Fixed by building `ziren-shrink-export` at `5f6b89a`: a copy of the checkout with
+every `Cargo.toml` rev swapped and the lock regenerated (the two revs also differ
+in crate version 2.2.0 vs 2.2.1, so a stale lock fails with a `links =
+"zkm-core-machine-sys"` conflict — the lock must be dropped and rebuilt).
