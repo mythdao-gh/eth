@@ -1,6 +1,6 @@
 # PLAN: one canonical deployment per stateless third-party contract
 
-Status: **IMPLEMENTING — C-1 landed; C-2 build + rehearsal DONE (40/40 at predicted addresses, real proof verifies through the entry); C-3/C-4 blocked only on the six-chain broadcast (funded signer)**
+Status: **IMPLEMENTING — C-1 landed; C-2 build + rehearsal + precompute DONE; C-3 wired counterfactually (the address is pinned in attest and mythos, the check fails closed); the six-chain broadcast (funded signer) is deferred — 800M gas is a lot, so nothing waits on it**
 
 Open action for the user: the broadcast — 240 txs, ~848M gas across 1/8453/42161/11155111/84532/421614, from a funded signer. Everything else is ready and verified. Command:
 `node src/canonical-deploy.js canonical-plan-5f6b89a.json --build "/Volumes/Large Files/ziren-build/canonical-profile-5f6b89a/build" --chain <id>` (per chain), then write the registry entry from `registryEntryFromPlan`. · 2026-12-28 · scope: `eth/deploy` (a registry of
@@ -846,3 +846,46 @@ address is live: write the registry entry (`registryEntryFromPlan`), then C-3 �
 with `terminal` = the registry address, and mythos's `ZkHandler` `_verifier` arg
 = the same (the generated terminal is already `IZkVerifier`; the two consumer
 vkeys stay per-consumer).
+
+### C-2/C-3 — the precomputed address plumbed counterfactually (2026-12-29)
+
+The broadcast is deferred (800M gas), so the address is recorded and wired
+**before** it exists, guarded so nothing can accept a proof through a codeless
+address.
+
+**Deploy repo (`00d09dd`)**:
+- `precomputeEntry(plan)`: the entry's `pending: true` record — `address`
+  `0x0938CBe39656a4589C1Ae9186cf39f2354F8c956`, `kernelCount` 37, `setModules`
+  (37 `(address, codeHash)`), `setRoot` `0x2e0154f3…08da`, `setRootAll`,
+  `verifierProgramHash` `0x4ccbd8f3…f960`, `recursionRoot` `0x00e57ad0…3cd5`,
+  `upstreamRev` `5f6b89a`, `profile` `ziren@5f6b89a`, and the **sub-contracts**
+  the entry/closing ctors create (`predictedChildren`: `kernelTable`
+  `0x20F01b67…3f3D`, `proofCacheModule` `0x4321D7Df…95A6`, `nativeClosingDriver`
+  `0xf43D8254…0FCF`). All three sub-contract predictions were checked against the
+  real anvil deployment — addresses **and** code hashes match
+  (`kernelTable()` returned `0x20F01b67…3f3D`, the cache `0xec285407…be4f`, the
+  driver `0x825cf785…b511`).
+- the entry is in `canonical.json` as `ziren.compactShrink.keccak@5f6b89a`,
+  `pending: true`; `canonical check` reports `pending (not yet deployed)` and
+  **fails closed** (exit 1). Once the broadcast lands it turns `ok` with no edit.
+- 47 tests.
+
+**Attest (`3c83ece`, 36 tests)**: `src/CanonicalDeployments.sol` pins the
+address and the profile hashes; `ZirenCompactShrinkAttestationVerifier` now takes
+`address(0)` as "use the canonical terminal", and `verify` calls the terminal's
+own `verifyProof(programVKey, publicValues, proofBytes)` (the duplicate
+`sha256`/selector logic is gone); a revert (wrong key, bad selector, invalid
+proof) is a rejection, not a bubble.
+
+**Mythos (`a1edc5c`, 98 tests)**: `src/CanonicalDeployments.sol` (same constants);
+and a **security fix that the counterfactual made necessary**:
+`ZkHandler` now requires `address(verifier).code.length != 0` before
+`verifyProof`. In the EVM a call to an address with no code **succeeds**, so a
+verifier pointer at the still-pending canonical address (or an unset verifier)
+would have made `verifyProof` a no-op and accepted every proof. Test:
+`test_zkhandler_rejects_a_verifier_with_no_code`.
+
+**What the broadcast changes, when it happens**: nothing in the wiring. The plan
+is fixed, the addresses are fixed (permissionless salts), and the only state
+change is `pending → ok` in `canonical check`. The remaining step is the
+mechanical broadcast itself (`deployCanonicalPlan`, rehearsed on anvil).
