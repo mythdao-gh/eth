@@ -1,6 +1,6 @@
 # PLAN: one canonical deployment per stateless third-party contract
 
-Status: **IMPLEMENTING — C-1 landed; C-2 build DONE (profile on Ziren 5f6b89a, verified on a local Osaka node); broadcast pending** · 2026-12-28 · scope: `eth/deploy` (a registry of
+Status: **IMPLEMENTING — C-1 landed; C-2 build + dry-run DONE (rehearsed on anvil with real CreateX: 40/40 at predicted addresses, real proof verifies); broadcast awaiting a funded signer** · 2026-12-28 · scope: `eth/deploy` (a registry of
 canonical deployments), the link's deploy specs, and the research record
 (incorporated: mythos + blobvernance review, and Tacit's deployment — §4.3)
 
@@ -790,3 +790,35 @@ separate txs.
 
 The broadcast when a signer is provided: 40 `CreateX.deployCreate3` txs per
 chain in plan order (kernels → whir → closing → entry), then the registry entry.
+
+### C-2 — the broadcast rehearsed end to end on anvil (2026-12-29, deploy @ `29f03af`)
+
+`deployCanonicalPlan` (new) is the executable broadcast: 40 `CreateX.deployCreate3`
+txs in plan order, with
+- fail-closed preconditions: every salt permissionless, `predictCreateXCreate3`
+  matching the plan, and the chain's CreateX runtime equal to the canonical hash
+  (`0xbd8a7ea8…eb53f`), else abort;
+- resume: an address that already has code is skipped, and if the plan has a
+  `codeHash` it is asserted;
+- local nonce tracking with a nonce-error retry (a per-tx
+  `getTransactionCount` raced the provider and ethers reused a nonce — the same
+  class of bug the `deploy check` "latest lag" fix addressed);
+- code read at the receipt's own block, not `"latest"` (a lagging RPC otherwise
+  reports no code for a contract that is deployed).
+
+**Rehearsed for real** — anvil with the real CreateX runtime installed at the
+canonical address, then the **real 40-row plan**: all 40 deployed at exactly the
+predicted addresses (entry `0x0938CBe39656a4589C1Ae9186cf39f2354F8c956`), and on
+the deployed entry:
+- `kernelCount()` = 37, `verifierProgramHash()` = `0x4ccbd8f3…f960`
+  (= `sourceProgramHash`), entry runtime 12,061 B;
+- **the real proof verifies**: `verify(program_vkey, depth-first.bin,
+  output_digest)` returns `1` on the 204,542-byte packet
+  (`program_vkey` `0x009bc9f4…84c4`, digest `0x442f80d2…fcd5`);
+- `canonical check` returns **`ok`** with `setRoot` equal to the plan's
+  `setRootKernels` (`0x2e0154f3…08da`).
+
+So the entire path is proven on a real CreateX deployment: plan → 40 txs →
+predicted addresses → registry entry → proof accepted. **The only thing that
+remains is the same broadcast on the six real chains, which needs a funded
+signer** (no key anywhere; 240 txs / ~848M gas).
