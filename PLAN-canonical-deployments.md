@@ -1,6 +1,9 @@
 # PLAN: one canonical deployment per stateless third-party contract
 
-Status: **IMPLEMENTING — C-1 landed; C-2 build + dry-run DONE (rehearsed on anvil with real CreateX: 40/40 at predicted addresses, real proof verifies); broadcast awaiting a funded signer** · 2026-12-28 · scope: `eth/deploy` (a registry of
+Status: **IMPLEMENTING — C-1 landed; C-2 build + rehearsal DONE (40/40 at predicted addresses, real proof verifies through the entry); C-3/C-4 blocked only on the six-chain broadcast (funded signer)**
+
+Open action for the user: the broadcast — 240 txs, ~848M gas across 1/8453/42161/11155111/84532/421614, from a funded signer. Everything else is ready and verified. Command:
+`node src/canonical-deploy.js canonical-plan-5f6b89a.json --build "/Volumes/Large Files/ziren-build/canonical-profile-5f6b89a/build" --chain <id>` (per chain), then write the registry entry from `registryEntryFromPlan`. · 2026-12-28 · scope: `eth/deploy` (a registry of
 canonical deployments), the link's deploy specs, and the research record
 (incorporated: mythos + blobvernance review, and Tacit's deployment — §4.3)
 
@@ -822,3 +825,24 @@ So the entire path is proven on a real CreateX deployment: plan → 40 txs →
 predicted addresses → registry entry → proof accepted. **The only thing that
 remains is the same broadcast on the six real chains, which needs a funded
 signer** (no key anywhere; 240 txs / ~848M gas).
+
+### State at hand-off (2026-12-29)
+
+| repo | HEAD | state |
+| --- | --- | --- |
+| `mythdao-gh/deploy` | `29f03af` | C-1 registry + check; the profile plan; the executor; rehearsal green |
+| `eth` (myth plan) | `05a0942` | this document |
+| `mythos` | `19464ad` | docs record the canonical entry + the one-line `ZkHandler` wiring |
+
+Verified artifacts: `/Volumes/Large Files/ziren-build/canonical-profile-5f6b89a/`
+(`build/`, `proof/`, `verification.json`). The plan's addresses are
+chain-independent (permissionless CreateX salts, profile-scoped labels), so the
+entry will be `0x0938CBe39656a4589C1Ae9186cf39f2354F8c956` on every chain.
+
+Nothing technical remains. The single open item is the broadcast from a funded
+signer (a user decision: 240 txs, ~848M gas across the six chains). When the
+address is live: write the registry entry (`registryEntryFromPlan`), then C-3 —
+`attest`'s `ZirenCompactShrinkAttestationVerifier` collapses onto `verifyProof`
+with `terminal` = the registry address, and mythos's `ZkHandler` `_verifier` arg
+= the same (the generated terminal is already `IZkVerifier`; the two consumer
+vkeys stay per-consumer).
