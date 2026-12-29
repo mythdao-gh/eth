@@ -889,3 +889,35 @@ would have made `verifyProof` a no-op and accepted every proof. Test:
 is fixed, the addresses are fixed (permissionless salts), and the only state
 change is `pending → ok` in `canonical check`. The remaining step is the
 mechanical broadcast itself (`deployCanonicalPlan`, rehearsed on anvil).
+
+### C-3 — the codeless-verifier guard: corrected rationale (2026-12-29)
+
+Mythos reviewed `a1edc5c` and challenged my claim that "a call to an address
+with no code succeeds". Verified empirically (solc 0.8.37, a scratch forge
+project):
+
+| shape | codeless target |
+| --- | --- |
+| high-level `IVoid(a).ping()` | **reverts** (solc emits EXTCODESIZE) |
+| `try IVoid(a).ping() {} catch {}` | **reverts outside the catch** — the try site reverts, `catch` does not run |
+| `bool ok; (ok,) = a.staticcall(...)` | **`ok == true`** (succeeds) |
+
+So the guard is:
+- in **mythos** `ZkHandler`: defence-in-depth — the high-level call already
+  reverts, but the requirement should not rest on the compiler's call lowering
+  (a future low-level refactor would make `verifyProof` a silent no-op).
+  Comment corrected; guard kept.
+- in **attest** `ZirenCompactShrinkAttestationVerifier`: **also added
+  explicitly** (`if (address(terminal).code.length == 0) return false;`) — that
+  is the one place a `try/catch` shape could mis-convert a codeless success, and
+  the adapter treats `address(0)` as "canonical terminal", so a deployment
+  before the broadcast gets a codeless terminal. Now every `verify` is an
+  explicit `false` during the wait rather than a caught revert — same answer,
+  stated rather than incidental. Tests added (37 in attest).
+- the two consumer docs now say: while the canonical address is pending, every
+  attestation returns false — that is the expected state, not a proof bug.
+
+Also confirmed: with solc 0.8.37 the EXTCODESIZE count in the runtime is the same
+(2) with and without an explicit code-length check, i.e. canaries against the
+compiler's own check cannot be asserted statically; the behaviour tests above are
+the evidence.
