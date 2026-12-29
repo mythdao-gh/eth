@@ -26,12 +26,15 @@ never a per-project redeploy of a stateless verifier.
   Deploying it once per project (or per chain, per project) multiplies a 141M-gas
   cost by the number of consumers — and it has no per-consumer state: the
   verifier is a pure function of `(programVKey, proofPacket, expectedOutputDigest)`.
-- **There are two copies in the link already.** `attest` has
+- **Two copies in the link already (one of them not a real adapter).** `attest` has
   `ZirenCompactShrinkAttestationVerifier` (a 48-line adapter calling an
-  `IZirenCompactShrinkTerminal` at an address supplied at construction) and
-  `mythos` has `src/ZirenShrinkVerifier.sol` (a 66-line adapter) + a vendored
-  copy of the upstream sources in `vendor/ziren-shrink-verifier/` (20 files, 2,953
-  lines). Neither pins a shared address today.
+  `IZirenCompactShrinkTerminal` at an address supplied at construction, and
+  re-doing the `sha256` + selector check the terminal already does) and `mythos`
+  has `src/ZirenShrinkVerifier.sol` — *not* a production adapter but a compile/test
+  shim for the vendored reference interpreter (`ShrinkReferenceVerifier`),
+  because mythos had no generated profile — plus a vendored copy of the upstream
+  sources in `vendor/ziren-shrink-verifier/` (20 files, 2,953 lines). Neither
+  pins a shared address today.
 - **The deploy tool already has the determinism to make one address work on every
   chain**: EIP-7997 factory `0x4e59…956C`, CREATE2 for chain-independent initcode,
   CREATE3 for per-chain args (`eth/deploy`; `deploy check` fails closed on a
@@ -54,9 +57,14 @@ The registry record (in `eth/deploy`, `canonical.json`, one file checked in):
   "contracts": {
     "ziren.compactShrink.keccak": {
       "address": "0x…",                      // same on every chain where deployed
-      "chainIds": [1, 8453, 42161],         // chains where it is live (absent = not deployed there)
+      "chainIds": [1, 8453, 42161, 11155111, 84532, 421614],
       "codeHash": "0x…",                     // keccak256(runtime) — the trust anchor
-      "source": "ziren-shrink-verifier@<rev>",
+      "setRoot": "0x…",                      // keccak256 over the sorted module codeHashes (a set, not one contract)
+      "setCodeHashes": ["0x…", "0x…"],       // the 43 module runtimes, individually
+      "verifierHash": "0x…",                 // bytes4(VERIFIER_HASH) — the selector proofBytes must start with
+      "profile": "compact_shrink_vk_<….bin>", // the build profile (a Ziren version, not a program)
+      "upstreamRev": "a9322c2",              // pinned Ziren revision
+      "source": "ziren-shrink-verifier@a9322c2",
       "license": "MIT",
       "stateless": true,
       "deployer": "mythdao"                  // or "third-party:<name>"
@@ -71,15 +79,40 @@ Rules:
    initcode, or CREATE3 when constructor args differ per chain — then the
    registry records the per-chain address). The registry is the single source of
    truth; consumers pin the address, never a per-project deploy.
-2. **Pinned by code hash.** `deploy check` verifies `keccak256(runtime)` at the
+2. **Pinned by code hash.** `canonical check` verifies `keccak256(runtime)` at the
    registry address equals `codeHash`; a mismatch is `drifted (canonical code)`.
    A verifier is authorization-critical: its code hash *is* the trust anchor
    (the same property `tacit`'s `ZirenBlockVerifier` uses: the chain checks the
    verifier's code hash).
-3. **One canonical deployment covers the link.** A consumer references it; it
+3. **A set is pinned as a set** (mythos review, 2026-12-28). `codeHash` pins only
+   the terminal; `NativeTerminalVerifier` loads immutable-deployed kernel
+   modules through its `kernelTable` (`address public immutable kernelTable`,
+   built in its constructor from `address[] modules` — a swapped kernel under a
+   pinned terminal would pass a single-contract pin). So an entry may carry
+   `setRoot = keccak256(abi.encode(sorted module codeHashes))` (or the explicit
+   `setCodeHashes` list), and `canonical check` asserts every module runtime
+   hash, not just the terminal.
+4. **The profile is a field, not a program** (mythos review). The verifier is
+   built for a Ziren *version*, not a program: `programVKey` is a *call
+   argument*, and one terminal serves many programs of that version. Record
+   `upstreamRev`, `profile` and `verifierHash` (the 4-byte selector proofBytes
+   must start with — `WrongVerifierSelector` otherwise). **`programVKey` is
+   per-consumer and is never a registry field** (attest's aggregator vkey
+   `0x00a7da81…1e70` and mythos's guest vkey are different, and both stay in
+   their own repos).
+5. **`chainIds` means "usable there", not merely "deployed there"**
+   (blobvernance review). A precompile-gated contract is plain bytecode and can
+   be deployed on any EVM chain, but every call reverts where its precompile is
+   absent (`KzgBlobScheme` needs Cancun 0x0a point evaluation and `blobhash`;
+   `MerkleCommitment` is pure sha256 and genuinely chain-agnostic). So an entry
+   that needs a precompile carries a `requires` field (e.g.
+   `[{ "precompile": "0x0a", "since": "cancun" }, { "opcode": "0x49", "since": "cancun" }]`)
+   and `canonical check` reports `usable: false` on a chain that lacks it, rather
+   than passing on an address whose every call reverts.
+6. **One canonical deployment covers the link.** A consumer references it; it
    does not deploy its own. If a consumer needs a *different* profile (another
-   `programVKey`, another proof system), that is a different contract, not a
-   second copy of the same one.
+   program, another proof system), that is a different contract, not a second
+   copy of the same one.
 
 ---
 
@@ -89,35 +122,56 @@ Rules:
 of `(programVKey, proofPacket, expectedOutputDigest)`; the generated profile
 (`NativeTerminalVerifier` + immutable Yul kernels) is 43 contracts, deployed as a
 set. One such set, deployed once by CREATE2 from its (chain-independent) build,
-is the canonical instance; the two adapters (`attest`'s and `mythos`'s) both call
-it.
+is the canonical instance; `attest`'s adapter and mythos's `ZkHandler` both
+point at it.
 
 Three things to reconcile (they are the reason there are two copies today):
 
-1. **The two adapters differ in shape, not in verification.** `attest`'s calls an
-   `IZirenCompactShrinkTerminal.verify(programVKey, wire, outputDigest)`
-   (`view returns bool`); `mythos`'s calls an `IZkVerifier.verifyProof(programVKey,
-   publicValues, proofBytes)` (reverts on invalid). The canonical terminal is
-   the upstream `verify(bytes32,bytes,bytes32) returns (bool)`; both adapters
-   call it with their own argument mapping (both compute `sha256(publicValues)` —
-   `attest`'s `sha256(batchDigest)` is exactly that). So unification is: pick
-   the terminal's one signature, and let each consumer keep a thin adapter that
-   maps to it. **No consumer changes its own interface.**
+1. **The generated terminal *is already* the interface — no adapter for mythos,
+   one thin adapter for attest** (mythos review, 2026-12-28, verified against
+   `NativeTerminalVerifier.sol:117-131` and `ZkHandler.sol:101,162`).
+   `NativeTerminalVerifier` exposes `verifyProof(bytes32 programVKey, bytes
+   calldata publicValues, bytes calldata proofBytes) external view`, which is
+   exactly `IZkVerifier` — the signature `ZkHandler` calls, including the 4-byte
+   selector check (`bytes4(proofBytes[:4]) == bytes4(VERIFIER_HASH)`, reverting
+   `WrongVerifierSelector`) and `sha256(publicValues)`. So for mythos the change
+   is **a constructor argument** (`ZkHandler`'s `IZkVerifier _verifier` = the
+   registry address), not contract source. `mythos/src/ZirenShrinkVerifier.sol`
+   is **not** a production adapter: it exists only because mythos vendors the
+   reference interpreter (`ShrinkReferenceVerifier`) and has no generated
+   profile; it stays as the compile/test shim for the vendored sources (its own
+   docstring: "swapping this adapter for the generated profile is a
+   constructor-argument change only").
+
+   For `attest`: `ZirenCompactShrinkAttestationVerifier` is the one thin adapter
+   in the deploy path. It currently re-does what the terminal does — computes
+   `sha256(batchDigest)` and strips the selector itself. It should instead call
+   `verifyProof(programVKey, publicValues, proofBytes)` and drop the duplicate
+   digest/selector logic; `sha256(batchDigest)` *is* `sha256(publicValues)`.
+   **One signature for both consumers: `verifyProof`.** (§8's open question is
+   settled by upstream.)
 2. **The two copies of the vendored sources.** `mythos` vendors the upstream
    (`vendor/ziren-shrink-verifier/`, 20 files) and `attest` calls a terminal
    built from it. The vendored copy stays (it is the audit artifact); the
    *deployment* is one.
-3. **The deployment procedure.** `scripts/build-native.py` + `compile-machine.py`
-   produce the 43 contracts per profile; a single deploy script deploys the set
-   via CREATE2 (chain-independent build → same address on every chain), then the
-   canonical terminal at a fixed address. `eth/attest`'s README records the
-   measured gas (141M deploy / 15.3M verify) and the pinned `programVKey`
-   `0x00a7da8129a96e35b4dc920850114baed780d22f19b890a1717cb6f0edeb1e70`.
+3. **The deployment procedure is 43 transactions, not one** (mythos review). The
+   set is ~141M gas and the EIP-7825 per-tx cap is 16,777,216 on every target
+   chain, so the set cannot be one transaction: `canonical deploy` is a
+   deterministic series of 43 CREATE2 txs (one per module, then the terminal),
+   each from chain-independent initcode → the same addresses on every chain.
+   A verify is 15,315,571 gas (91.3% of the cap) — so the canonical instance
+   requires a chain whose block gas limit is **≥ ~16M** (mainnet's 30M and the
+   L2s' 16.7M both qualify, but only just; note this in the entry's `requires`).
+   `scripts/build-native.py` + `compile-machine.py` produce the set per profile;
+   `eth/attest`'s README records the measured gas and attest's aggregator
+   `programVKey` `0x00a7da8129a96e35b4dc920850114baed780d22f19b890a1717cb6f0edeb1e70`.
 
-**Deliverable.** A canonical Ziren instance address in `eth/deploy/canonical.json`,
-the two adapters pointed at it (constructor default = the registry address), and a
-`deploy check` assertion that `keccak256(runtime)` matches the registry's
-`codeHash`.
+**Deliverable.** A canonical Ziren instance address in `eth/deploy/canonical.json`
+(with the `setRoot`/`setCodeHashes`/`verifierHash`/`profile` fields above),
+`attest`'s adapter collapsed onto `verifyProof` and pointed at the registry
+address, mythos's `ZkHandler` verifier arg = the registry address (no source
+change), and `canonical check` asserting the terminal code hash *and* every
+module hash.
 
 ---
 
@@ -156,7 +210,8 @@ are Sepolia-only for Ziren anyway). What we *can* reuse are the **factories**
 already references (Multicall3, EntryPoint v0.7, Permit2 if used). So:
 
 - record the reused ones in the registry (do not redeploy),
-- deploy the Ziren compact-shrink verifier **once** and point both adapters at it,
+- deploy the Ziren compact-shrink verifier **once** and point attest's adapter and
+  mythos's `ZkHandler` at it,
 - refuse the Groth16/Plonk gateways explicitly (the hash-based rule), recorded so
   the question is not reopened.
 
@@ -165,53 +220,69 @@ already references (Multicall3, EntryPoint v0.7, Permit2 if used). So:
 ## 5. The registry + check (in `eth/deploy`)
 
 - `canonical.json` (`mythdao-deploy.canonical.v1`) — the record (`address`,
-  `chainIds`, `codeHash`, `source`, `license`, `stateless`, `deployer`).
+  `chainIds`, `codeHash`, `setRoot`/`setCodeHashes`, `verifierHash`, `profile`,
+  `upstreamRev`, `source`, `license`, `stateless`, `deployer`, `requires`).
 - `canonical check` — a new CLI verb: for each entry and each chain in
   `chainIds`, read `eth_getCode` at `address`, assert `keccak256(runtime)` equals
-  the recorded `codeHash`; a chain where the address has no code prints
-  `missing on <chainId>` (fail closed if the manifest says it should be there).
+  the recorded `codeHash` **and every module in `setCodeHashes`**; a chain where
+  the address has no code prints `missing on <chainId>` (fail closed if the
+  manifest says it should be there); an entry with `requires` prints
+  `usable: false on <chainId>` where the precompile/gas limit is absent.
   (Reuses the same fail-closed `deploy check` pattern as the factory check.)
-- `canonical deploy` — the one-time CREATE2 deployment of a set from its
-  chain-independent build (Ziren: 43 contracts), writing the address + code hash
-  into `canonical.json`.
-- Consumers (`attest`'s adapter, `mythos`'s adapter) take the registry address as
-  their default constructor arg, so a new deployment of a consumer does not
-  redeploy the verifier.
+- `canonical deploy` — the deterministic CREATE2 series for a set (Ziren: 43
+  txs, one per module + the terminal, same addresses on every chain), writing
+  the address, code hash, `setRoot` and `verifierHash` into `canonical.json`.
+- Consumers (`attest`'s adapter's `terminal` default, mythos's `ZkHandler`
+  `_verifier` constructor arg) take the registry address, so a new deployment of
+  a consumer does not redeploy the verifier.
 
 ## 6. Per-repo dispositions
 
 | repo | change |
 | --- | --- |
 | `eth/deploy` | `canonical.json`, `canonical check`, `canonical deploy`; `deploy check` gains a code-hash assertion for a contract whose manifest names a canonical entry |
-| `eth/attest` | `ZirenCompactShrinkAttestationVerifier`'s `terminal` defaults to the registry address; its `programVKey` stays the aggregator guest's vkey; no redeploy of the verifier |
-| `mythos` | `ZirenShrinkVerifier` / `ZkHandler`'s verifier default to the registry address; the vendored sources stay the audit artifact |
+| `eth/attest` | `ZirenCompactShrinkAttestationVerifier`: call `verifyProof(programVKey, publicValues, proofBytes)` (drop the duplicate `sha256`/selector logic) and default `terminal` to the registry address; its `programVKey` stays the aggregator guest's vkey; no redeploy of the verifier |
+| `mythos` | **no contract source change**: `ZkHandler`'s `_verifier` constructor arg = the registry address (`NativeTerminalVerifier` is already `IZkVerifier`); `ZirenShrinkVerifier.sol` stays only as the compile/test shim for the vendored reference sources; docs + fixtures get the registry pointer |
 | `eth/autolift` | Multicall3 entry recorded (already delegatecalls `0xcA11…CA11`); no change |
 | `eth/wallitify` | EntryPoint v0.7 entry recorded; no change |
-| consumers of the Groth16/Plonk gateways | **none** — `deploy`'s own rule (PLAN-deploy R-4: no RAILGUN, hash-based only) already excludes them; recorded |
+| `blobvernance` | no verifier consumed (precompiles only: 0x05, 0x0a). Optional registry entries `KzgBlobScheme` (chainIds = *usable*, needs Cancun 0x0a + `blobhash`) and `MerkleCommitment` (pure sha256, chain-agnostic); no gas argument, address not load-bearing (consumers resolve by `schemeId`) — record only if the registry should be the one place that answers "where is the blobs scheme" |
+| `eth/deploy` chainIds (Ziren) | `[1, 8453, 42161, 11155111, 84532, 421614]` — mythos's zkVM set (`docs/zkvm-plan.md:248`); attest's hub chain is separate, add when known |
+| consumers of the Groth16/Plonk gateways | **none** — `deploy`'s own rule (PLAN-deploy R-4: no RAILGUN, hash-based only) already excludes them; recorded (blobvernance confirms its path is precompile-only, no pairing) |
 
 ## 7. Milestones
 
 | id | milestone | done when |
 | --- | --- | --- |
-| C-1 | **the registry** — `eth/deploy/canonical.json` (schema + the reused singletons: Multicall3, EntryPoint v0.7), `canonical check` (code-hash assertion per chain, fail closed), node tests | `canonical check` passes against the chains where the singletons are live; a wrong code hash fails |
-| C-2 | **the canonical Ziren instance** — build the 43-contract set from a pinned upstream rev, CREATE2-deploy it once (address recorded), `canonical deploy` + the code-hash pin | the address in `canonical.json`; `canonical check` green; `eth/attest`'s measured verify (15.3M) reproduced through the registry address |
-| C-3 | **point the two adapters at it** — `attest`'s `ZirenCompactShrinkAttestationVerifier` and `mythos`'s `ZirenShrinkVerifier` default to the registry address | both repos' tests green with the registry address; no per-project verifier deploy remains |
+| C-1 | **the registry** — `eth/deploy/canonical.json` (schema + the reused singletons: Multicall3, EntryPoint v0.7; the `setRoot`/`requires`/`chainIds`-semantics fields), `canonical check` (code-hash + set-hash assertion per chain, `usable` per `requires`, fail closed), node tests | `canonical check` passes against the chains where the singletons are live; a wrong code hash or a swapped module hash fails; a chain lacking a required precompile reports `usable: false` |
+| C-2 | **the canonical Ziren instance** — build the 43-contract set from a pinned upstream rev, CREATE2-deploy the series of 43 txs once (addresses recorded), `canonical deploy` + the code-hash/setRoot pin over all six chains | the address + `setRoot` in `canonical.json`; `canonical check` green on the six chains; `eth/attest`'s measured verify (15.3M) reproduced through the registry address |
+| C-3 | **point the consumers at it** — `attest`'s `ZirenCompactShrinkAttestationVerifier` collapsed onto `verifyProof` with `terminal` = the registry address; mythos's `ZkHandler` `_verifier` arg = the registry address (no source change) | both repos' tests green with the registry address; no per-project verifier deploy remains |
 | C-4 | **the research record** — `eth/PLAN-canonical-deployments.md` §4 (this doc) + the "why not RISC Zero router / Ziren gateway" note in `eth/deploy`'s README | recorded, so the question is not reopened |
 
-## 8. Open questions
+## 8. Open questions / resolved
 
-- **Which chains does the canonical Ziren instance need?** The registry's
-  `chainIds` should be the chains where a consumer (attest hub or mythos core) is
-  live; a CREATE2 build from chain-independent initcode gives one address on any
-  chain added later without a redeploy of the *set* (the factory makes a fresh
-  CREATE2 at the same address).
-- **The 43-contract set's address stability.** Each module is immutable and
-  deployed by CREATE2 from its own build; the set is deterministic. Confirm the
-  build is reproducible (`compile-machine.py` + `build-native.py` with the
-  pinned solc) so the code hash matches across machines.
-- **Whether `NativeTerminalVerifier` (the generated entry) is itself the
-  canonical terminal, or a tiny wrapper exposing the unified `verify(bytes32,
-  bytes, bytes32)`** — the upstream entry already exposes `verifyProof(programVKey,
-  publicValues, proofBytes)`; the adapters map to it.
+Resolved by review (2026-12-28):
+
+- **Signature** — `verifyProof(bytes32,bytes,bytes)`; `NativeTerminalVerifier` is
+  already `IZkVerifier` and `ZkHandler` calls it unchanged; attest's adapter
+  collapses to it.
+- **Chains (mythos)** — `[1, 8453, 42161, 11155111, 84532, 421614]`. A CREATE2
+  set from chain-independent initcode gives the same addresses on any chain added
+  later; no redeploy of the *set* (a fresh CREATE2 series at the same addresses).
+- **`programVKey`** — per-consumer, never a registry field.
+
+Still open:
+
+- **attest's hub chains** — mythos's six are the zkVM set; attest's hub chain
+  list is separate and should be added to `chainIds` when known (the two
+  consumers may differ; the set is the same).
+- **Reproducibility of the 43-module build** — confirm `compile-machine.py` +
+  `build-native.py` with the pinned solc produce byte-identical runtimes across
+  machines, so `setRoot` matches (this is what makes the set pin meaningful).
+- **Whether to record the optional blobvernance entries** (`KzgBlobScheme`,
+  `MerkleCommitment`) — no gas argument, address not load-bearing; record only
+  if the registry should answer "where is the blobs scheme".
+- **`requires` shape** — precompiles/opcodes/gas limits as a small struct list
+  (e.g. `{precompile:"0x0a", since:"cancun"}`); confirm the field names before
+  C-1 writes them.
 - **`canonical deploy` vs a foundry script**: a forge script with the deploy
   tool's state file is the existing pattern; the registry write is the new part.
