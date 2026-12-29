@@ -1,6 +1,6 @@
 # PLAN: one canonical deployment per stateless third-party contract
 
-Status: **IMPLEMENTING — C-1 landed (mythdao-gh/deploy @ d5a03d9)** · 2026-12-28 · scope: `eth/deploy` (a registry of
+Status: **IMPLEMENTING — C-1 landed; C-2 code side ready, build+deploy blocked on the Ziren profile build** · 2026-12-28 · scope: `eth/deploy` (a registry of
 canonical deployments), the link's deploy specs, and the research record
 (incorporated: mythos + blobvernance review, and Tacit's deployment — §4.3)
 
@@ -525,3 +525,41 @@ Still open:
   (deployer-bound salt…)`), the set verification reading `kernelCount()` /
   `kernels(i)` from the terminal itself and asserting each module's code hash at
   that address, and `requires`/`usable`.
+
+### C-2 — the canonical Ziren instance: code side landed, deployment blocked
+
+**Landed (deploy @ `7bcc601`)**: `permissionlessSaltFor(label)` mines a CreateX
+salt that is a permissionless place (random 20-byte prefix, byte 21 = `0x00`, so
+permissionless *and* chain-independent — the same address on every chain);
+`planCreateXSet` turns a build's artifacts into the ordered CREATE3
+`deployCreate3(bytes32,bytes)` txs (`0x9c36a286`) at those places. Validated: the
+address prediction reproduces Tacit's mainnet entry
+(`0x000000000001a133bb85ca514d60ef5a62acbeea`) from their salt+sender, which is
+the `_guard` path CreateX's own `computeCreate3Address(salt)` view does *not*
+model (it ignores `_guard`, and returned a different address — so the mirror is
+the correct one).
+
+**Blocked: the 43-contract build needs a Ziren profile, which is not buildable
+here.** The generated set is per proof profile and comes from the OPSuccinct
+generator: `compile-machine.py` reads `machine.json` + `marker.json` +
+`marker_shift.json` (a machine profile captured from a Ziren run via the
+`zkm-pcs` export hook: `ZIREN_WHIR_EXPORT_DIR` → `whir-input.json` →
+`capture-to-whir-input.py`). Those inputs are host/toolchain artifacts
+(`zkmup` release 20260917 + the OPSuccinct checkout at `a9322c2`), not in the
+repo; attest's README records the recipe (`scripts/build-native.py --solc
+0.8.30`). So the 43 runtimes, their `setRoot` and the terminal's `verifierHash`
+must be produced where that toolchain lives, then recorded into `canonical.json`
+with `canonical deploy`.
+
+**Also needed for the broadcast**: a funded signer on each of the six chains
+(the 141M-gas set = 43 txs of ~3.3M gas each). The plan's `canonical deploy`
+will refuse any salt that is not a permissionless place, and `canonical check`
+refuses a deployer-bound salt — so the addresses are reproducible by anyone and
+pin no key.
+
+Next: produce the profile build (OPSuccinct + `zkmup` toolchain), run
+`planCreateXSet` over its 43 artifacts, broadcast on the six chains, write the
+entry (address, `codeHash`, `setRoot` over the 43 `(address, codeHash)` pairs,
+`setModules`, `kernelCount`, `verifierHash`, `profile`, `upstreamRev`) into
+`canonical.json`, then C-3 (attest adapter → `verifyProof`, mythos `ZkHandler`
+arg = the registry address).
