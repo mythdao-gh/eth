@@ -1,6 +1,6 @@
 # PLAN: common escrow, a PPOI list condition, and escrow wrappers
 
-Status: **IMPLEMENTED — E-0, E-3 landed; E-1/E-2 mythos with t-7e8e** · 2026-12-28 · scope: new package `eth/escrow`
+Status: **IMPLEMENTED — E-0/E-1/E-2/E-3 and P-1/P-2 landed; all adopters green** · 2026-12-28 · scope: new package `eth/escrow`
 (`mythdao-gh/escrow`) + a full `mythos` migration (gas **and** liquidity) +
 every adapter migrated
 
@@ -684,12 +684,74 @@ embedder — there is no reference deployment to point it at.
   escrow and opens a fresh one; `_claim` settles the stake escrow then pays the
   computed `stake ± slash ± reward` to `to`. **56 forge tests green** (55 +
   the slot pin). `lib/escrow` pinned at `714d34e`.
-- **E-1 / E-2 (mythos gas + liquidity) — with t-7e8e**, interface + both slots
-  sent (`mythdao.escrow.mythos.core.v1` = `0xdbd60701…d000`,
-  `mythdao.escrow.mythos.liquidity.v1` = `0x428f6d7f…6900`); they must run the
-  conformance suite and keep their 68 forge tests green.
+- **E-1 (mythos gas) ✅ landed** — `mythos` @ `71a6ee1` (`9804e42` E-1, `987d82c`
+  E-2, `71a6ee1` foundry.lock pin). `MythosCore` is an `EscrowCore` in its slot
+  `mythdao.escrow.mythos.core.v1` (`0xdbd60701…d000`, pinned + recomputed in
+  test); escrow state leaves `CoreLayout`; `escrowBudget` → `_open` (token =
+  gasToken, payee = gasRecipient, partialDraw = true, spender = this, condition
+  = this — the meter's settle refunds the undrawn remainder), `chargeGas` →
+  `this.draw`, `settleGas` → `_settle` (idempotent), `escrowStateOf` added,
+  `escrowOf/spentOf/payerOf` read `EscrowState`. **One-shot escrow vs repeated
+  runs**: ids `gasEscrowId(peripheral, seq)` (seq 0 = `bytes32(uint160(peripheral))`
+  per §2.1; seq > 0 = `keccak256(peripheral, seq)`), `currentGasEscrowOf` added.
+  **Squatting guard** (a real find: a public `open` with a predictable id means a
+  stranger could pre-open the id and capture the budget) — `escrowBudget` refuses
+  an id whose terms are not the canonical gas terms and skips to the next seq
+  (a top-up keeps existing terms). `MythosLibrary` and peripherals untouched.
+  The shared conformance list (14) runs against the core's slot in
+  `test/GasEscrowConformance.t.sol`; **96 forge tests** (was 68; +20 gas, +8 liquidity).
+- **E-2 (mythos liquidity) ✅ landed** — same commit: `LiquidityPeripheral` is an
+  `EscrowCore` in `mythdao.escrow.mythos.liquidity.v1` (`0x428f6d7f…6900`,
+  pinned). **deposit = open** (id `keccak256("mythos.liquidity.deposit", this,
+  token, user, seq)`, payee = this, partialDraw + spender = this; the sender
+  allowlist is enforced in `_open`, tested enforced+unset rejects and an
+  allowlisted user passes). **withdraw = the redemption draw** from the deposit
+  escrow (the ledger supplies `shares*reserve/totalShares`, the escrow the
+  transition; the push is a no-op since payee = this, then the depositor is
+  paid). **migrate(token, shares, target, terms, beneficiary, data, …)** → **any
+  `IEscrow`**: `dstId = keccak256(data)`, terms + beneficiary passed through
+  unchanged, `srcId = keccak256(abi.encode(target, dstId, terms, beneficiary,
+  amount))` recorded in `lastMigrationSourceId[token][user]` + the event,
+  `target.open(dstId, terms, beneficiary, amount)`; liquidity destination →
+  block 2 (both ledgers), foreign `IEscrow` → block 1 (withdraw body). Inline
+  transfers removed from B0/B1/B2. 8 liquidity-escrow tests incl. a **foreign**
+  `IEscrow` migration and the custody invariants (custody ≥ reserve, release ≤
+  reserve).
 - **P-1 / P-2 ✅ landed** (in E-0): the registry, the commitment, the condition
   and `PpoiEscrow` are in the package and tested (10 tests: list publish,
   provider signature, forged update refused, pass for a clear subject, refuse a
   flagged subject, stale root fail closed, missing list fail closed, escrow
   settles on pass, refunds on fail, sender allowlist).
+
+## 12. Review notes on the mythos landing (t-7e8e)
+
+Verified: `mythos` @ `71a6ee1`, `lib/escrow` pinned `714d34e`, **96 forge tests
+green**, both slots pinned by tests, the shared conformance list running against
+the gas-escrow slot, `migrate` into a **foreign** `IEscrow` landing with the
+caller's terms/beneficiary, and the migration ids matching v6/v7 exactly
+(`dstId = keccak256(data)`, `srcId = keccak256(abi.encode(target, dstId, terms,
+beneficiary, amount))`).
+
+**Accepted as-is** (their open question about the deposit/withdraw shape): the
+v8 plan's table says `withdraw` = *settle*, and their implementation instead
+**draws** the redemption out of the deposit escrow (payee = the peripheral, so
+the push is a no-op) and then pays the depositor. That is equivalent in effect
+and keeps the meter primitive (`draw` + `spender`) as the redemption mechanism;
+the alternative (one escrow per redemption whose payee is the depositor and whose
+settle is the redemption) would need a fresh escrow per withdraw and no ledger
+amount anyway. **No change requested** — noted here so the plan's wording and the
+implementation are not read as a discrepancy later.
+
+Two things worth carrying forward:
+
+- **The squatting guard is the general lesson for a public `open`.** `open` is
+  public (the payer is an argument, not a gate) and escrow ids are predictable
+  (`bytes32(uint160(peripheral))`, `keccak256(roundId, voter)`). Any embedder
+  whose id derivation is reusable must refuse an id whose terms are not its own
+  and skip past it — mythos does this in `escrowBudget`. The escrow package
+  could carry the helper (`_openOwnTerms`) if a third embedder needs it.
+- **The `condition = the core itself` for the meter** (the always-false settle
+  branch refunds the undrawn remainder) is `MythosCore` implementing
+  `IEscrowCondition.isSatisfied` (pure false) rather than a separate contract —
+  fine, and the same shape `attest`'s `LeanProofRegistry` uses for its own
+  attestation condition.
