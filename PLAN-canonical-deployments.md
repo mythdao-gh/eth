@@ -60,8 +60,11 @@ The registry record (in `eth/deploy`, `canonical.json`, one file checked in):
       "address": "0x…",                      // same on every chain where deployed
       "chainIds": [1, 8453, 42161, 11155111, 84532, 421614],
       "codeHash": "0x…",                     // keccak256(runtime) — the trust anchor
-      "setRoot": "0x…",                      // keccak256 over the sorted module codeHashes (a set, not one contract)
-      "setCodeHashes": ["0x…", "0x…"],       // the 43 module runtimes, individually
+      "setRoot": "0x…",                      // keccak256 over the sorted (address, codeHash) pairs of the module set
+      "setModules": [                        // the 43 modules, in the terminal's kernelTable order
+        { "index": 0, "address": "0x…", "codeHash": "0x…" }
+      ],
+      "kernelCount": 43,                     // terminal's own kernelCount() (read, not trusted from a list)
       "verifierHash": "0x…",                 // bytes4(VERIFIER_HASH) — the selector proofBytes must start with
       "profile": "compact_shrink_vk_<….bin>", // the build profile (a Ziren version, not a program)
       "upstreamRev": "a9322c2",              // pinned Ziren revision
@@ -89,16 +92,34 @@ Rules:
    `0xef` (an EIP-7702 delegation, whose account could point the code elsewhere)
    and must contain no DELEGATECALL / CALLCODE / SELFDESTRUCT — so no proxy can
    swap what it runs and it cannot remove itself.
-3. **A set is pinned as a set** (mythos review, 2026-12-28). `codeHash` pins only
-   the terminal; `NativeTerminalVerifier` loads immutable-deployed kernel
-   modules through its `kernelTable` (`address public immutable kernelTable`,
-   built in its constructor from `address[] modules` — a swapped kernel under a
-   pinned terminal would pass a single-contract pin). So an entry may carry
-   `setRoot = keccak256(abi.encode(sorted module codeHashes))` (or the explicit
-   `setCodeHashes` list), and `canonical check` asserts every module runtime
-   hash, not just the terminal. **Precedent:** Tacit's `programs/pins.json`
-   pins a `code.ziren_kernels_hash` over the `(address, code hash)` list of the
-   kernel contracts (§4.3) — the same construction.
+3. **A set is pinned as a set of (address, codeHash) pairs** (mythos review,
+   2026-12-28, second round). `codeHash` pins only the terminal;
+   `NativeTerminalVerifier` loads immutable-deployed kernel modules through its
+   `kernelTable` (`address public immutable kernelTable`, built in its
+   constructor from `address[] modules` — a swapped kernel under a pinned
+   terminal would pass a single-contract pin). **Pinning code hashes alone is not
+   enough**: a kernel's address is a function of salt + initcode, so an
+   attacker could deploy the *same* module code at a different address (a shadow
+   set) and a hash-only pin would accept it; and the terminal's constructor
+   stores the addresses it was given, so what must be pinned is *which* modules
+   the `kernelTable` points at. Therefore:
+   `setRoot = keccak256(abi.encode(sorted (address, codeHash) pairs))`, plus the
+   explicit `setModules` list (`{index, address, codeHash}` in kernelTable order),
+   and `canonical check` **reads the terminal's own getters** — `kernelCount()`,
+   `kernelTable()`, and `kernels(i) returns (address)` — then asserts each
+   returned address's `codehash` equals the recorded `codeHash` for that index
+   and that `kernelCount()` matches. (Verified available on a real deployment:
+   `kernels(uint256)` selector `0xd4f6ab79`, `kernelCount()` `0xc087af2a`,
+   `kernelTable()` `0x84d2e6fc` — on Tacit's mainnet entry `kernelCount() = 36`,
+   `kernels(0) = 0xF4f38Ff3…1799`, 2,707 bytes, code hash `0x17b91655…7828`.)
+   `NativeTerminalVerifier`'s own constructor already does the hash-only half
+   (`keccak256` over `modules[i].codehash` == `approvedCommitment`); the
+   registry adds the address binding and the live check. **Precedent:** Tacit's
+   `programs/pins.json` `code.ziren_kernels_hash` is a hash over the
+   `(address, code hash)` list (§4.3) — use that shape, not a code-hash-only list.
+   `VERIFIER_HASH` is *not* readable on the deployed base contract (it is a
+   subclass immutable; the base has no getter — checked: the call reverts), so
+   `verifierHash` is recorded from the build, not read.
 4. **The profile is a field, not a program** (mythos review). The verifier is
    built for a Ziren *version*, not a program: `programVKey` is a *call
    argument*, and one terminal serves many programs of that version. Record
@@ -120,6 +141,17 @@ Rules:
    does not deploy its own. If a consumer needs a *different* profile (another
    program, another proof system), that is a different contract, not a second
    copy of the same one.
+7. **A canonical address must be at a permissionless place** (mythos review,
+   2026-12-28). Otherwise the registry would be pinning a single deployer's key
+   as a trust assumption: a `msg.sender`-prefixed CreateX salt is reachable only
+   by that sender (§4.3 table), so the address is not reproducible by anyone
+   else. `canonical.json` carries the `salt` (so the derivation is auditable) and
+   `canonical check` (or the manifest review) refuses to record an entry whose
+   salt form is not permissionless — for CreateX that is **byte 21 = `0x00` with
+   a random 20-byte prefix** (or our EIP-7997 `mythdao.deploy.v1` derivation,
+   which is already permissionless). Third-party entries are exempt only by being
+   recorded as `deployer: "third-party:<name>"` with their own place (e.g.
+   Multicall3, EntryPoint — deployed by others, used as-is).
 
 ---
 
@@ -174,7 +206,8 @@ Three things to reconcile (they are the reason there are two copies today):
    `programVKey` `0x00a7da8129a96e35b4dc920850114baed780d22f19b890a1717cb6f0edeb1e70`.
 
 **Deliverable.** A canonical Ziren instance address in `eth/deploy/canonical.json`
-(with the `setRoot`/`setCodeHashes`/`verifierHash`/`profile` fields above),
+(with the (address, codeHash) `setRoot`/`setModules`/`kernelCount`/`verifierHash`/
+`profile` fields above),
 `attest`'s adapter collapsed onto `verifyProof` and pointed at the registry
 address, mythos's `ZkHandler` verifier arg = the registry address (no source
 change), and `canonical check` asserting the terminal code hash *and* every
@@ -237,6 +270,12 @@ give is chain-independence for the same deployer: `RedeployProtectionFlag.False`
 puts no `block.chainid` in the guarded salt, so those places are the same on any
 chain Tacit redeploys from that account. **Reproducible ≠ anyone-can-deploy.**
 
+**Recorded for the registry rule** (mythos review, 2026-12-28): because their place
+is deployer-bound, their address must **not** be treated as a canonical place we
+could ever deploy at or recommend; and our own `canonical deploy` must use the
+permissionless form so the registry never pins a single deployer's key as a trust
+assumption (§2 rule 7, §5).
+
 **What "anyone can deploy" would require (CreateX salt forms).** CreateX's
 `_guard` reads the salt's first 20 bytes as the sender class and byte 21 as the
 redeploy flag:
@@ -290,7 +329,10 @@ program key.
    `code.ziren_kernels_hash`) is the same idea as our `canonical.json`. In
    particular `code.ziren_kernels_hash` (`0x5bf1d064…`) is **the hash over the
    (address, code hash) list of the kernel contracts** — a direct precedent for
-   mythos's `setRoot` over the module set (§2 rule 3). They also ship
+   mythos's `setRoot` over the module set (§2 rule 3) — and note theirs is over
+   **(address, code hash) pairs**, which is the shape we adopt (addresses, not
+   just hashes: a hash-only pin would accept a shadow set at other addresses).
+   They also ship
    `script/verify-pins.sh` (compare pins with what is deployed) and a
    `check()` that reruns post-deploy checks sending nothing — the same job as
    our `canonical check`.
@@ -346,22 +388,31 @@ all six chains) and the **canonical singletons** the link already references
 ## 5. The registry + check (in `eth/deploy`)
 
 - `canonical.json` (`mythdao-deploy.canonical.v1`) — the record (`address`,
-  `chainIds`, `codeHash`, `setRoot`/`setCodeHashes`, `verifierHash`, `profile`,
-  `upstreamRev`, `source`, `license`, `stateless`, `deployer`, `requires`, and
-  the per-contract `salt` + `deployer` from Tacit's place-file pattern so a
+  `chainIds`, `codeHash`, `setRoot` over the **(address, codeHash)** pairs +
+  `setModules` list + `kernelCount`, `verifierHash`, `profile`, `upstreamRev`,
+  `source`, `license`, `stateless`, `deployer`, `requires`, and the
+  per-contract `salt` + `deployer` from Tacit's place-file pattern so a
   deployment can be replayed and verified — §4.3).
 - `canonical check` — a new CLI verb: for each entry and each chain in
   `chainIds`, read `eth_getCode` at `address`, assert `keccak256(runtime)` equals
-  the recorded `codeHash` **and every module in `setCodeHashes`**; assert the
-  code is not an `0xef` delegation and contains no DELEGATECALL / CALLCODE /
-  SELFDESTRUCT (authorization-critical entries); a chain where the address has no
-  code prints `missing on <chainId>` (fail closed if the manifest says it should
-  be there); an entry with `requires` prints `usable: false on <chainId>` where
-  the precompile/gas limit is absent. (Reuses the same fail-closed `deploy check`
+  the recorded `codeHash`; **for a set entry, call the terminal's own getters**
+  (`kernelCount()`, `kernels(i) returns (address)`) and assert each returned
+  address's `codehash` equals the recorded `codeHash` at that index and that
+  `kernelCount()` matches — so the check verifies *which* modules the
+  `kernelTable` actually points at, not a manifest list; assert the code is not
+  an `0xef` delegation and contains no DELEGATECALL / CALLCODE / SELFDESTRUCT
+  (authorization-critical entries); a chain where the address has no code prints
+  `missing on <chainId>` (fail closed if the manifest says it should be there);
+  an entry with `requires` prints `usable: false on <chainId>` where the
+  precompile/gas limit is absent. (Reuses the same fail-closed `deploy check`
   pattern as the factory check; Tacit's `verify-pins.sh` is the same idea.)
-- `canonical deploy` — the deterministic CREATE2 series for a set (Ziren: 43
-  txs, one per module + the terminal, same addresses on every chain), writing
-  the address, code hash, `setRoot` and `verifierHash` into `canonical.json`.
+- `canonical deploy` — the deterministic series for a set (Ziren: 43 txs, one per
+  module then the terminal, same addresses on every chain), **using a
+  permissionless chain-independent salt** (CreateX: byte 21 = `0x00`, random
+  20-byte prefix; or our EIP-7997 `mythdao.deploy.v1` — §2 rule 7), writing the
+  address, code hash, `setRoot` over the (address, codeHash) pairs and
+  `verifierHash` into `canonical.json`. Refuses to write an entry whose salt
+  form is deployer-bound.
 - Consumers (`attest`'s adapter's `terminal` default, mythos's `ZkHandler`
   `_verifier` constructor arg) take the registry address, so a new deployment of
   a consumer does not redeploy the verifier.
@@ -384,8 +435,8 @@ all six chains) and the **canonical singletons** the link already references
 
 | id | milestone | done when |
 | --- | --- | --- |
-| C-1 | **the registry** — `eth/deploy/canonical.json` (schema + the reused singletons: Multicall3, EntryPoint v0.7; the `setRoot`/`requires`/`chainIds`-semantics fields; per-contract `salt` + `deployer`), `canonical check` (code-hash + set-hash assertion per chain, the `0xef`/DELEGATECALL/CALLCODE/SELFDESTRUCT assertions, `usable` per `requires`, fail closed), node tests | `canonical check` passes against the chains where the singletons are live; a wrong code hash or a swapped module hash fails; a chain lacking a required precompile reports `usable: false`; an `0xef`-delegated or delegatecall-bearing entry is refused |
-| C-2 | **the canonical Ziren instance** — build the 43-contract set from a pinned upstream rev, CREATE2-deploy the series of 43 txs once (addresses recorded), `canonical deploy` + the code-hash/setRoot pin over all six chains | the address + `setRoot` in `canonical.json`; `canonical check` green on the six chains; `eth/attest`'s measured verify (15.3M) reproduced through the registry address |
+| C-1 | **the registry** — `eth/deploy/canonical.json` (schema + the reused singletons: Multicall3, EntryPoint v0.7; the `setRoot`/`setModules`/`kernelCount`/`requires`/`chainIds`-semantics fields; per-contract `salt` + `deployer`), `canonical check` (code-hash assertion per chain **plus read the terminal's `kernelCount()`/`kernels(i)` getters and assert each address's codehash**; the `0xef`/DELEGATECALL/CALLCODE/SELFDESTRUCT assertions; `usable` per `requires`; refuse a deployer-bound salt form; fail closed), node tests | `canonical check` passes against the chains where the singletons are live; a wrong code hash, a swapped module, or a kernel at a different address fails; a chain lacking a required precompile reports `usable: false`; an `0xef`-delegated, delegatecall-bearing or deployer-salt entry is refused |
+| C-2 | **the canonical Ziren instance** — build the 43-contract set from a pinned upstream rev, deploy the series of 43 txs once at a **permissionless** salt (addresses recorded), `canonical deploy` + the code-hash / (address, codeHash) `setRoot` pin over all six chains | the address + `setRoot` in `canonical.json`; `canonical check` green on the six chains (getters read, kernel addresses matched); `eth/attest`'s measured verify (15.3M) reproduced through the registry address |
 | C-3 | **point the consumers at it** — `attest`'s `ZirenCompactShrinkAttestationVerifier` collapsed onto `verifyProof` with `terminal` = the registry address; mythos's `ZkHandler` `_verifier` arg = the registry address (no source change) | both repos' tests green with the registry address; no per-project verifier deploy remains |
 | C-4 | **the research record** — `eth/PLAN-canonical-deployments.md` §4 (this doc) + the "why not RISC Zero router / Ziren gateway" note in `eth/deploy`'s README | recorded, so the question is not reopened |
 
@@ -427,7 +478,11 @@ Still open:
   **If CreateX: pick the permissionless chain-independent salt form** — random 20
   bytes + byte 21 = `0x00` (§4.3 table); the `msg.sender`-prefixed form would
   bind our canonical addresses to one deployer key (Tacit's mistake, or a
-  deliberate choice if we only ever deploy from one account).
+  deliberate choice if we only ever deploy from one account). **Decided**
+  (mythos review, 2026-12-28): the canonical set uses the permissionless form,
+  and `canonical check` refuses a deployer-bound salt as a trust assumption
+  (§2 rule 7) — a `msg.sender`-prefixed place would mean only that key could
+  ever reach the address.
 - **Whether to adopt Tacit's streaming ABI now or only if forced** — our
   measured one-tx verify fits (15.3M < 16.7M), but a future profile may not; and
   streaming bakes the program key, so it would change the entry-per-program
