@@ -1,6 +1,6 @@
 # PLAN: one canonical deployment per stateless third-party contract
 
-Status: **IMPLEMENTING — C-1 landed; C-2 blocked on the Ziren-revision alignment decision (§3.1)** · 2026-12-28 · scope: `eth/deploy` (a registry of
+Status: **IMPLEMENTING — C-1 landed; C-2 build DONE (profile on Ziren 5f6b89a, verified on a local Osaka node); broadcast pending** · 2026-12-28 · scope: `eth/deploy` (a registry of
 canonical deployments), the link's deploy specs, and the research record
 (incorporated: mythos + blobvernance review, and Tacit's deployment — §4.3)
 
@@ -688,3 +688,36 @@ Fixed by building `ziren-shrink-export` at `5f6b89a`: a copy of the checkout wit
 every `Cargo.toml` rev swapped and the lock regenerated (the two revs also differ
 in crate version 2.2.0 vs 2.2.1, so a stale lock fails with a `links =
 "zkm-core-machine-sys"` conflict — the lock must be dropped and rebuilt).
+
+### C-2 — the build succeeded (2026-12-29)
+
+The full chain ran on Ziren `5f6b89a`:
+`emit_guest_fixture` (mythos) → `mythos-guest-host export` (compressed proof
+270,919 B) → `export_fixture shrink` at `5f6b89a` → `compile-machine.py`
+(712 registers, 28,192 ops) → `build-native.py --solc 0.8.30` (**37 kernels**,
+entry, whir tail, closing module, native closing driver, proof-cache module).
+
+**The build's own acceptance passes on a local Osaka node** (`measure.py
+--capped-osaka`): `complete_verification_succeeded: true`,
+**verify 15,318,245 gas** (fits the 16,777,216 cap), **deploy 141,407,952 gas**
+— reproducing attest's earlier figures (15,315,571 / 141,407,940) on the aligned
+revision.
+
+Profile identity produced by the build:
+- `program_vkey` (mythos-guest) `0x009bc9f41223121d62760659639811ecf8c90775af34261f6ac8ed47459e84c4`
+- `profile_id` `0x6d2c14aacc9022479d6cab78ff1b14fc4650df5e9dd108976730509db97aafc8`
+- `output_digest` `0x442f80d237b6cd71fa6716f03489d4c3a4936798ad6fdafa152e7d778bfbfcd5`
+- `source_program_hash` `0x4ccbd8f37bcf07912a024210c2036dfb9e22a086122d1a75a06ed8fea969f960`
+- `entry_creation_hash` `0x20d43c1d0f79ccf2d13fc7567a51646b91e1d89671d51129311b143f6cf0661b`
+- kernel count 37, packet 246,750 bytes (204,542 depth-first; 85,316 + 121,758
+  in two packets)
+
+Notable: the earlier `a9322c2` figure for attest came from a 37-kernel build too,
+so the aligned `5f6b89a` build lands at the same shape — the `6e3d303` Keccak
+change did not move the gas materially.
+
+**Remaining for C-2**: broadcast the set on the six chains from a funded signer
+(43 txs), then write the registry entry (address, codeHash, setRoot over the 37
+`(address, codeHash)` pairs, setModules, kernelCount, verifierProgramHash,
+verifierHash, profile, upstreamRev, recursionRoot). The measured `verifierHash`
+and `verifierProgramHash` come from `native.json`/the entry artifact.
