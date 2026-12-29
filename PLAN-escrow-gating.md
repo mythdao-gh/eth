@@ -716,7 +716,9 @@ embedder — there is no reference deployment to point it at.
   block 2 (both ledgers), foreign `IEscrow` → block 1 (withdraw body). Inline
   transfers removed from B0/B1/B2. 8 liquidity-escrow tests incl. a **foreign**
   `IEscrow` migration and the custody invariants (custody ≥ reserve, release ≤
-  reserve).
+  reserve, and — closed in `mythos` @ `32c78ad` — **sum(shares) == totalShares**,
+  pinned through the exact ledger roots after the deposit and after a
+  redemption; test-only change, 96 forge still green).
 - **P-1 / P-2 ✅ landed** (in E-0): the registry, the commitment, the condition
   and `PpoiEscrow` are in the package and tested (10 tests: list publish,
   provider signature, forged update refused, pass for a clear subject, refuse a
