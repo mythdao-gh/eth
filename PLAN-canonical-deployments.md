@@ -1,7 +1,8 @@
 # PLAN: one canonical deployment per stateless third-party contract
 
-Status: **DRAFT v1 for review** · 2026-12-28 · scope: `eth/deploy` (a registry of
+Status: **DRAFT v2 for review** · 2026-12-28 · scope: `eth/deploy` (a registry of
 canonical deployments), the link's deploy specs, and the research record
+(incorporated: mythos + blobvernance review, and Tacit's deployment — §4.3)
 
 Two asks:
 
@@ -83,7 +84,11 @@ Rules:
    registry address equals `codeHash`; a mismatch is `drifted (canonical code)`.
    A verifier is authorization-critical: its code hash *is* the trust anchor
    (the same property `tacit`'s `ZirenBlockVerifier` uses: the chain checks the
-   verifier's code hash).
+   verifier's code hash). **Plus two structural assertions** (taken from Tacit's
+   `ZirenBlockVerifier` constructor, §4.3): the entry's code must not start with
+   `0xef` (an EIP-7702 delegation, whose account could point the code elsewhere)
+   and must contain no DELEGATECALL / CALLCODE / SELFDESTRUCT — so no proxy can
+   swap what it runs and it cannot remove itself.
 3. **A set is pinned as a set** (mythos review, 2026-12-28). `codeHash` pins only
    the terminal; `NativeTerminalVerifier` loads immutable-deployed kernel
    modules through its `kernelTable` (`address public immutable kernelTable`,
@@ -91,7 +96,9 @@ Rules:
    pinned terminal would pass a single-contract pin). So an entry may carry
    `setRoot = keccak256(abi.encode(sorted module codeHashes))` (or the explicit
    `setCodeHashes` list), and `canonical check` asserts every module runtime
-   hash, not just the terminal.
+   hash, not just the terminal. **Precedent:** Tacit's `programs/pins.json`
+   pins a `code.ziren_kernels_hash` over the `(address, code hash)` list of the
+   kernel contracts (§4.3) — the same construction.
 4. **The profile is a field, not a program** (mythos review). The verifier is
    built for a Ziren *version*, not a program: `programVKey` is a *call
    argument*, and one terminal serves many programs of that version. Record
@@ -186,7 +193,7 @@ at it instead of deploying our own.
 | candidate | address | state | verdict |
 | --- | --- | --- | --- |
 | **EIP-7997 deterministic factory** (Arachnid proxy) | `0x4e59b44847b379578588920cA78FbF26c0B4956C` | 69-byte runtime, same on every EVM chain; already our factory | **use it** (already is); `deploy` checks its runtime fail-closed |
-| **CreateX** | `0xba5Ed099633D3B313e4D5F7bdc1305d3c28ba5Ed` | broad chain coverage (createx.rocks); CREATE2/CREATE3 + permissioned deploy guards | **candidate** if we need CREATE3 without our `Batcher`; otherwise redundant (our factory covers CREATE2; the Batcher covers CREATE3 and is assembly + halmos-proven) |
+| **CreateX** | `0xba5Ed099633D3B313e4D5F7bdc1305d3c28ba5Ed` | **verified identical on all six of our chains** (1, 8453, 42161, 11155111, 84532, 421614): same 11,838-byte runtime, sha256 `fa1034b5…`. CREATE2/CREATE3 with a salt guard (`_guard`/`_parseSalt`): a `msg.sender`-prefixed salt is a **permissioned** place, a random-20-byte salt is permissionless and chain-independent (§4.3 table) | **adopt for the canonical set** — it gives a public `computeCreate3Address(salt)` view, one factory everywhere, and is what Tacit's place-file pattern is built on; we deploy at a *permissionless* salt, unlike Tacit. Our EIP-7997 factory + halmos-proven `Batcher` stay for the existing deploy path |
 | **Safe singleton factory** | `0x914d7Fec6aaC8cd542e72Bca78B30650d45643d71` | multi-chain; **upstream marks it deprecated** (the signer key is secp256k1, and Safe is migrating to EIP-7997) | **do not adopt**; superseded by EIP-7997 |
 | Multicall3 | `0xcA11bde05977b3631167028862bE2a173976CA11` | canonical, same address everywhere; `autolift`'s `Cell` already delegatecalls it | **already using it** — record in the registry, do not redeploy |
 | EntryPoint v0.7 | `0x0000000071727De22E5E9d8BAf0edAc6f37da032` | canonical ERC-4337 singleton; `wallitify`'s plan references it | **already canonical** — record it, do not redeploy |
@@ -199,19 +206,138 @@ at it instead of deploying our own.
 | **RISC Zero verifier router** | **A canonical router exists** (RISC Zero deploys and manages `RiscZeroVerifierRouter` per chain, e.g. `0x8EaB2D97Dfce405A1692a21b3ff3A172d593D319` on Ethereum mainnet, with versioned Groth16 verifiers behind it; `deployment.toml` in risc0-ethereum is the source). **But it is pairing-based (Groth16) and its versions are added/removed by RISC Zero governance** — our design rule (2026-12-25) is hash-based only, no Groth16/PLONK wrappers anywhere in the proof path. **Do not adopt** for the batching/attestation path. (It is worth recording as "exists, and why we do not use it".) |
 | **Ziren verifier gateway** (`ProjectZKM/zkm-contracts`) | A canonical gateway exists, but **only on Sepolia (11155111)** at `0xF43494aaBF009DA5b92Cc7Ef45530377d099b5ED` (the repo's `contracts/deployments/` has only `11155111.json`); it routes **Groth16 and Plonk** proofs by selector — pairing-based again. **Do not adopt**; `attest`'s README already records the pairing-free rule. |
 | **Ziren compact-shrink (hash-based) verifier** | **No canonical third-party deployment exists.** `ProjectZKM/zkOP`'s `contracts/ziren-shrink-verifier/` ships sources and the generated profile is built per proof profile (`build-native.py`), not published as an address; its own README notes "these figures have not been repeated on a public-network fork". So **we deploy it** — once, as the canonical instance (§3). This is exactly the contract the plan unifies. |
-| **tacit's `ZirenBlockVerifier`** | Third-party, checks a Ziren verifier **by code hash** — a useful precedent for the code-hash pin, not a deployment we can reuse (`z0r0z/tacit`, unrelated program). |
+| **tacit's `ZirenBlockVerifier`** | Third-party, checks a Ziren verifier **by code hash** — a useful precedent for the code-hash pin, not a deployment we can reuse (`z0r0z/tacit`, unrelated program). **See §4.3**: Tacit's Ziren set is on mainnet and is a real deterministic deployment, but it is not pointable-at for our proofs. |
 | **drand/BLS preinstalls (MegaETH), vlayer, stellar-risc0** | chain-specific or unrelated; not reusable as a canonical *EVM* verifier. |
 
-**Conclusion of the research:** among existing third-party deterministic
-deployments there is **no** hash-based Ziren verifier we can point at (the
-pairing-based gateways exist but are excluded by the hash-based rule, and they
-are Sepolia-only for Ziren anyway). What we *can* reuse are the **factories**
-(EIP-7997 — already ours) and a handful of **canonical singletons** the link
-already references (Multicall3, EntryPoint v0.7, Permit2 if used). So:
+### 4.3 Tacit's Ziren set — a real deterministic deployment, verified on-chain, and why it is not reusable
+
+Researched 2026-12-28 from `github.com/z0r0z/tacit` (MIT) and verified against
+mainnet RPC.
+
+**What is there.** `contracts/starfish/script/create3.json` is a place-file of
+CreateX CREATE3 addresses for a 41-contract Ziren set: the streaming entry
+`ZirenShrinkVerifier` `0x000000000001a133bb85ca514d60ef5a62acbeea`, `ZirenWhirTail`
+`0x957bd8bba24a7deaccdfeed898a5eef299e909e4`, `ZirenClosing`
+`0xb94e9fa560a219b0d607c5dcd8eb6927c879fc99`, and `ZirenKernel00..35` (36 kernels).
+On-chain check: the entry has 12,455 bytes of code and
+`keccak256(runtime) == 0x1d831543c2e89f721e87e93e5c22a50377c7b40db86c7c1e19812c3abf1322de`,
+which is exactly `ziren.entry_codehash` in their `programs/pins.json`. The tail,
+closing and kernels are deployed too. **It is mainnet-only**: zero code at those
+addresses on 8453, 42161 and 11155111 (checked).
+
+**It is not permissionless at those addresses — "anyone can deploy" does not
+hold.** Their salts are `deployer(20) || 0x00 || random(11)` with
+deployer `0x68575B073DE49a94e3E3ACf6F3A0d6E3b66267C7`. In CreateX's `_parseSalt` that is
+`SenderBytes.MsgSender + RedeployProtectionFlag.False`, so `_guard` returns
+`keccak256(abi.encode(bytes32(uint160(msg.sender)), salt))`: only that
+`msg.sender` reaches the address. Verified numerically — the deployer path gives
+`0x000000000001a133bB85ca514d60EF5A62ACbeEa` (matches), any third party gives
+`0x47158cbCCd22cFc010EC166Fd0801393B11d00FA` (does not). What the scheme *does*
+give is chain-independence for the same deployer: `RedeployProtectionFlag.False`
+puts no `block.chainid` in the guarded salt, so those places are the same on any
+chain Tacit redeploys from that account. **Reproducible ≠ anyone-can-deploy.**
+
+**What "anyone can deploy" would require (CreateX salt forms).** CreateX's
+`_guard` reads the salt's first 20 bytes as the sender class and byte 21 as the
+redeploy flag:
+
+| salt form | guarded salt | who can deploy | chain-independent |
+| --- | --- | --- | --- |
+| `msg.sender(20) ‖ 0x00 ‖ rand(11)` (Tacit's) | `keccak256(abi.encode(bytes32(uint160(msg.sender)), salt))` | only that sender | yes |
+| `msg.sender(20) ‖ 0x01 ‖ rand(11)` | `keccak256(abi.encode(msg.sender, block.chainid, salt))` | only that sender | no |
+| `0x00…00 ‖ 0x01 ‖ rand(11)` | `keccak256(abi.encode(block.chainid, salt))` | anyone | no |
+| **random 20 ‖ 0x00 ‖ rand(11)** | `keccak256(abi.encode(salt))` | **anyone** | **yes** |
+
+So a permissionless, chain-independent CreateX place is available (random 20
+bytes, byte 21 = `0x00`) — it is simply not the form Tacit used. Our own
+`mythdao.deploy.v1` salt derivation (EIP-7997 factory) is already permissionless
+and chain-independent; the CreateX route buys a public
+`computeCreate3Address(salt)` view and ubiquity, at the price of choosing the
+salt form deliberately (§8).
+
+**What *is* reusable from Tacit regardless:** the code. It is MIT-licensed and
+the build is reproducible — `programs/pins.sh ziren` rebuilds the guest and
+`programs/ziren-entry.sh` rebuilds the entry twice and requires the two builds'
+creation code to be byte-identical. So anyone can build the same set and deploy
+it at *their own* permissionless place; what they cannot do is reach Tacit's
+address, and what they cannot do with Tacit's entry is verify a *different*
+program (below).
+
+**It is not pointable-at for our proofs.** Tacit's entry is the *streaming*
+shape (their generator's `--two-step --dfs-merkle --merge-first-step`): its ABI is
+`begin(wire, digest, chunk)` / `step(index, state, chunk)` / `verify(proofPacket,
+digest)` — **no `programVKey` argument**. Their `pins.json` records
+`ziren.entry_application` (`0x00f874be…3b28`, their block program's key) and
+`ziren.entry_recursion_root` as values the generator **baked into the entry**
+(their docs: "the entry exposes no key"), and the deploy script requires
+`entry_application == ziren.program_vkey`. So the entry verifies only proofs of
+*their* block program under *their* recursion root. Our keys differ: attest's
+aggregator vkey is `0x00a7da81…1e70` and mythos's guest vkey is another. Pointing
+at their entry would reject every proof we produce. **Confirmed from the deployed
+bytecode's selector set** (`cast selectors` on the mainnet code): it exposes
+`verify(bytes,bytes32)` `0x6b406341`, `begin(bytes,bytes32,bytes)` `0x75f9411b`,
+`step(uint256,bytes,bytes)` `0xe8281a1a` — and **not**
+`verifyProof(bytes32,bytes,bytes)` `0x41493c60` nor
+`verify(bytes32,bytes,bytes32)` `0xdb8f57b3`, i.e. no entry point that takes a
+program key.
+
+**What we *can* take from it — three concrete things:**
+
+1. **The registry shape is already proven in the field.** Their `create3.json`
+   (per-contract `salt` + `address` + a `deployer`) plus `programs/pins.json`
+   (each contract's creation-code hash, `ziren.entry_codehash`,
+   `ziren.entry_application`, `ziren_zk.vk_root`, and
+   `code.ziren_kernels_hash`) is the same idea as our `canonical.json`. In
+   particular `code.ziren_kernels_hash` (`0x5bf1d064…`) is **the hash over the
+   (address, code hash) list of the kernel contracts** — a direct precedent for
+   mythos's `setRoot` over the module set (§2 rule 3). They also ship
+   `script/verify-pins.sh` (compare pins with what is deployed) and a
+   `check()` that reruns post-deploy checks sending nothing — the same job as
+   our `canonical check`.
+2. **Two extra assertions for an authorization-critical verifier.** Their
+   `ZirenBlockVerifier` constructor refuses an entry whose code is empty, whose
+   first byte is `0xef` (an **EIP-7702 delegation** — the account could point
+   elsewhere), or whose code contains any **DELEGATECALL / CALLCODE /
+   SELFDESTRUCT** (so no proxy can swap what it runs and it cannot remove
+   itself). `canonical check` should assert the same on every entry marked
+   `stateless: true` / authorization-critical.
+3. **The streaming shape is the answer if a one-transaction verify stops
+   fitting.** Their pinned Ziren needs `begin` + `step…` + `verify` because a
+   one-transaction verifier for *their* profile is past the 16,777,216 cap;
+   our attest profile measured 15,315,571 gas one-transaction (91.3% of the cap,
+   fits). So: adopt the streaming ABI only if a future pinned profile overflows
+   — and note that **the streaming shape bakes the program key** (above), so it
+   is one entry per program, not one per Ziren version. That is a design
+   consequence for the registry's `profile` field and for the adapter
+   interface: today `verifyProof(programVKey, publicValues, proofBytes)`
+   (one entry serves many programs); streaming would mean a per-program entry.
+
+Their profile differs from ours (36 kernels vs attest's 37; Ziren fork
+`9dad0989` on base `d991994c` vs attest's `a9322c2`), which is exactly why a
+`profile` + `upstreamRev` field is required (§2 rule 4) and why one canonical
+instance per (profile, chain) — not per program — is the right granularity.
+
+**Conclusion of the research:** the only hash-based Ziren verifier live anywhere
+is **Tacit's mainnet set** — real, deterministic, MIT, code-hash-pinned — but it
+cannot verify our proofs (their program key and recursion root are baked into
+the entry, which takes no `programVKey`), it exists only on chain 1, and its
+addresses are deployer-bound (`msg.sender`-prefixed CreateX salts), so we cannot
+deploy there either. The pairing-based gateways (RISC Zero router, Ziren
+gateway) are excluded by the hash-based rule, and Ziren's is Sepolia-only. So we
+still deploy the compact-shrink verifier ourselves — at a **permissionless**
+CreateX place or via EIP-7997 — and adopt Tacit's place-file/pins pattern, its
+`0xef`-delegation and DELEGATECALL/CALLCODE/SELFDESTRUCT checks, and its
+streaming ABI only if a future profile overflows. What we *can* reuse outright
+are the **factories** (EIP-7997 — already ours; CreateX, verified identical on
+all six chains) and the **canonical singletons** the link already references
+(Multicall3, EntryPoint v0.7, Permit2 if used). So:
 
 - record the reused ones in the registry (do not redeploy),
 - deploy the Ziren compact-shrink verifier **once** and point attest's adapter and
   mythos's `ZkHandler` at it,
+- adopt from Tacit's deployment the place-file + pins pattern, the
+  `0xef`/DELEGATECALL/CALLCODE/SELFDESTRUCT assertions in `canonical check`, and
+  the `kernels_hash` set-pin construction (§4.3),
 - refuse the Groth16/Plonk gateways explicitly (the hash-based rule), recorded so
   the question is not reopened.
 
@@ -221,14 +347,18 @@ already references (Multicall3, EntryPoint v0.7, Permit2 if used). So:
 
 - `canonical.json` (`mythdao-deploy.canonical.v1`) — the record (`address`,
   `chainIds`, `codeHash`, `setRoot`/`setCodeHashes`, `verifierHash`, `profile`,
-  `upstreamRev`, `source`, `license`, `stateless`, `deployer`, `requires`).
+  `upstreamRev`, `source`, `license`, `stateless`, `deployer`, `requires`, and
+  the per-contract `salt` + `deployer` from Tacit's place-file pattern so a
+  deployment can be replayed and verified — §4.3).
 - `canonical check` — a new CLI verb: for each entry and each chain in
   `chainIds`, read `eth_getCode` at `address`, assert `keccak256(runtime)` equals
-  the recorded `codeHash` **and every module in `setCodeHashes`**; a chain where
-  the address has no code prints `missing on <chainId>` (fail closed if the
-  manifest says it should be there); an entry with `requires` prints
-  `usable: false on <chainId>` where the precompile/gas limit is absent.
-  (Reuses the same fail-closed `deploy check` pattern as the factory check.)
+  the recorded `codeHash` **and every module in `setCodeHashes`**; assert the
+  code is not an `0xef` delegation and contains no DELEGATECALL / CALLCODE /
+  SELFDESTRUCT (authorization-critical entries); a chain where the address has no
+  code prints `missing on <chainId>` (fail closed if the manifest says it should
+  be there); an entry with `requires` prints `usable: false on <chainId>` where
+  the precompile/gas limit is absent. (Reuses the same fail-closed `deploy check`
+  pattern as the factory check; Tacit's `verify-pins.sh` is the same idea.)
 - `canonical deploy` — the deterministic CREATE2 series for a set (Ziren: 43
   txs, one per module + the terminal, same addresses on every chain), writing
   the address, code hash, `setRoot` and `verifierHash` into `canonical.json`.
@@ -248,12 +378,13 @@ already references (Multicall3, EntryPoint v0.7, Permit2 if used). So:
 | `blobvernance` | no verifier consumed (precompiles only: 0x05, 0x0a). Optional registry entries `KzgBlobScheme` (chainIds = *usable*, needs Cancun 0x0a + `blobhash`) and `MerkleCommitment` (pure sha256, chain-agnostic); no gas argument, address not load-bearing (consumers resolve by `schemeId`) — record only if the registry should be the one place that answers "where is the blobs scheme" |
 | `eth/deploy` chainIds (Ziren) | `[1, 8453, 42161, 11155111, 84532, 421614]` — mythos's zkVM set (`docs/zkvm-plan.md:248`); attest's hub chain is separate, add when known |
 | consumers of the Groth16/Plonk gateways | **none** — `deploy`'s own rule (PLAN-deploy R-4: no RAILGUN, hash-based only) already excludes them; recorded (blobvernance confirms its path is precompile-only, no pairing) |
+| `tacit` (external) | **nothing to consume, three things to copy** (§4.3): their Ziren set is mainnet-only and bakes their own program key into the entry, so it cannot verify our proofs; reused instead are the place-file + pins pattern, the `0xef`/DELEGATECALL/CALLCODE/SELFDESTRUCT assertions, and the `kernels_hash` set-pin construction |
 
 ## 7. Milestones
 
 | id | milestone | done when |
 | --- | --- | --- |
-| C-1 | **the registry** — `eth/deploy/canonical.json` (schema + the reused singletons: Multicall3, EntryPoint v0.7; the `setRoot`/`requires`/`chainIds`-semantics fields), `canonical check` (code-hash + set-hash assertion per chain, `usable` per `requires`, fail closed), node tests | `canonical check` passes against the chains where the singletons are live; a wrong code hash or a swapped module hash fails; a chain lacking a required precompile reports `usable: false` |
+| C-1 | **the registry** — `eth/deploy/canonical.json` (schema + the reused singletons: Multicall3, EntryPoint v0.7; the `setRoot`/`requires`/`chainIds`-semantics fields; per-contract `salt` + `deployer`), `canonical check` (code-hash + set-hash assertion per chain, the `0xef`/DELEGATECALL/CALLCODE/SELFDESTRUCT assertions, `usable` per `requires`, fail closed), node tests | `canonical check` passes against the chains where the singletons are live; a wrong code hash or a swapped module hash fails; a chain lacking a required precompile reports `usable: false`; an `0xef`-delegated or delegatecall-bearing entry is refused |
 | C-2 | **the canonical Ziren instance** — build the 43-contract set from a pinned upstream rev, CREATE2-deploy the series of 43 txs once (addresses recorded), `canonical deploy` + the code-hash/setRoot pin over all six chains | the address + `setRoot` in `canonical.json`; `canonical check` green on the six chains; `eth/attest`'s measured verify (15.3M) reproduced through the registry address |
 | C-3 | **point the consumers at it** — `attest`'s `ZirenCompactShrinkAttestationVerifier` collapsed onto `verifyProof` with `terminal` = the registry address; mythos's `ZkHandler` `_verifier` arg = the registry address (no source change) | both repos' tests green with the registry address; no per-project verifier deploy remains |
 | C-4 | **the research record** — `eth/PLAN-canonical-deployments.md` §4 (this doc) + the "why not RISC Zero router / Ziren gateway" note in `eth/deploy`'s README | recorded, so the question is not reopened |
@@ -284,5 +415,20 @@ Still open:
 - **`requires` shape** — precompiles/opcodes/gas limits as a small struct list
   (e.g. `{precompile:"0x0a", since:"cancun"}`); confirm the field names before
   C-1 writes them.
+- **`canonical check` extra assertions** (from Tacit, §4.3): refuse code
+  starting `0xef` (EIP-7702 delegation) and code containing DELEGATECALL /
+  CALLCODE / SELFDESTRUCT for an authorization-critical entry.
 - **`canonical deploy` vs a foundry script**: a forge script with the deploy
   tool's state file is the existing pattern; the registry write is the new part.
+- **CreateX CREATE3 vs our Batcher for the canonical set** — CreateX is verified
+  identical on all six chains (11,838 bytes, sha256 `fa1034b5…`) and is what
+  Tacit's place-file pattern is built on; our Batcher is halmos-proven and
+  already wired. Pick one before C-2 (the registry records salts either way).
+  **If CreateX: pick the permissionless chain-independent salt form** — random 20
+  bytes + byte 21 = `0x00` (§4.3 table); the `msg.sender`-prefixed form would
+  bind our canonical addresses to one deployer key (Tacit's mistake, or a
+  deliberate choice if we only ever deploy from one account).
+- **Whether to adopt Tacit's streaming ABI now or only if forced** — our
+  measured one-tx verify fits (15.3M < 16.7M), but a future profile may not; and
+  streaming bakes the program key, so it would change the entry-per-program
+  granularity (see §4.3).
