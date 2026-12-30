@@ -34,6 +34,8 @@ repo tracks only the shared plan, docs, and cross-repo scripts.
   Start there.
 - **[PLAN-wallet-delegation.md](./PLAN-wallet-delegation.md)** — ERC-7710/7715
   delegation plan, with [implementation notes](./docs/wallet-delegation/IMPLEMENTATION.md).
+- **[PLAN-wrapper-swaps.md](./PLAN-wrapper-swaps.md)** — wrapper-aware swaps: swap
+  the inner token, not the wrapper (unwrap → swap → wrap, any venue, nested).
 
 ## Dependency model
 
