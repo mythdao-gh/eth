@@ -30,3 +30,5 @@ utils/
 node_modules/
 node_modules/
 pnpm-lock.yaml
+# wrapper-aware swaps package (2026-12-30)
+swap/
