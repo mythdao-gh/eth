@@ -1,7 +1,8 @@
 # PLAN: wrapper-aware swaps — swap the inner token, not the wrapper
 
-Status: **DRAFT v2 — for review** · 2026-12-30 · scope: new package `eth/swap` (`mythdao-gh/swap`) + no
-wrapper changes required (adapters sit outside the wrappers)
+Status: **IMPLEMENTED — S-1..S-5 landed in `eth/swap` (`mythdao-gh/swap` @ 778fa86); 33 forge tests
+green** · 2026-12-30 · scope: new package `eth/swap` (`mythdao-gh/swap`) + no wrapper changes
+required (adapters sit outside the wrappers)
 
 **One-line:** a wrapper token `W` is `wrap(I)`. Liquidity should only ever be
 needed for the **inner** token `I` — never for `W`. A swap from `W1` to `W2` is
@@ -422,3 +423,56 @@ the V4Quoter) and feeds the corresponding plan's `minOut`.
   that cannot quote (the plan says quote returns 0 and the caller supplies
   `minOut`); (c) the exact `ScShareAdapter` registration shape (one adapter per
   (wrapper, inner) pair, registered by the caller who knows the basket).
+
+
+---
+
+## 8. Implementation log
+
+- **S-1 (seam) ✅** — `mythdao-gh/swap` @ `778fa86`: `IWrapperAdapter`, `ISwapVenue`,
+  `ISwapRouter`/`Step`/`StepKind`, `WrapperRegistry` (advisory), `SafeMove`, `CodeScan`.
+  Tests: generic wrapper claimed + round-trips; unknown token not claimed; anchor walk
+  same-chain and a 6-layer chain (no cap); cycle reverts `WrapperCycle`; registry
+  advertises but `innerOf` refuses a liar.
+- **S-2 (executor) ✅** — `InnerSwapRouter`/`SwapRouter`: explicit `Step[]` only; balance
+  delta measured every step; exact approvals reset; no residue; native entry/payout;
+  `minOut` per leg + route; deadline; `nonReentrant`; `WethAdapter` + `Erc20WrapperAdapter`
+  (style 0 FakeableERC20, style 1 OZ `depositFor`/`withdrawTo`) + `MockVenue`.
+  Tests: `wrapper(WETH)→wrapper(DAI)` through a venue; native in (wrap leg) and native
+  out (unwrap leg); failing leg reverts the whole route; fee-on-transfer inner measured
+  (1.8 then 1.62 of 2); under-`minOut` per leg and route; deadline; non-standard ERC-20
+  (no return value); empty path; native value mismatch.
+- **S-3 (multi-wrapper / nesting / quote) ✅** — one WRAP/UNWRAP step per layer for a
+  `W3(W2(W1(base)))` chain; same-anchor two-step path with no venue; `INNER_SWAP` nested
+  path (shape-mismatch reverts); `quotePath` equals the executed amount.
+- **S-4 (current wrappers) ✅** — `Erc4626Adapter` (rate 2:1 shares ↔ base, `previewRedeem`
+  rounding); `ShareWrapperAdapter` named-inner `sc`-style basket (claim is per (wrapper,
+  inner) pair, never auto-claimed; deposit fee in `previewWrap`); `OutcomeToken`-shaped
+  wrapper fails closed (wrap reverts → route reverts, nothing moves).
+- **S-5 (venues) ✅** — `UniswapV2Venue` (`getAmountsOut` quote, path data),
+  `UniswapV3Venue` (`exactInputSingle`, no on-chain view quote → `quote` 0),
+  `UniswapV4Venue` (PoolManager `unlock`/`unlockCallback`/`swap`, `sync`+`settle`/`take`,
+  native `address(0)` currency, `PoolKey` in data, `minOut` enforced, callback caller
+  check). Mock PoolManager reproduces the v4 flash-accounting delta convention; tests
+  cover native pool and token→token. Canonical PoolManager addresses per chain are in
+  `spec/SPEC-wrapper-swaps.md` §6.
+- **Not done yet (follow-ups, not blockers):** the canonical singleton router deployment
+  across the six chains (`deploy` plan entry + CreateX permissionless salt) and fork
+  tests against the live WETH/USDC/DAI pools on v2/v3/v4; the optional `permit`/EIP-3009
+  entry; the `contract-api` `wrapperLegs` helper and the `websites` swap page.
+
+---
+
+## 9. Review notes
+
+- The generic adapter's `claims` is a **bytecode-selector heuristic** (it cannot tell a
+  real wrapper from a reverting stub such as `OutcomeToken`). The plan's guarantee is
+  fail-closed at execution (the whole route reverts), not perfect discovery: a caller
+  names its adapter, so discovery is a convenience only.
+- `wrap` in `Erc20WrapperAdapter` wraps **what actually arrived** after the pull, so a
+  fee-on-transfer inner is handled exactly (measured twice: once at the pull into the
+  adapter, once at the router's step delta).
+- v4's `quote` honestly returns 0: the V4Quoter computes by reverting and is not a view.
+  `minOut` from an off-chain quoter is the binding protection; the executor measures the
+  delivered balance delta regardless.
+- `WrapperRegistry` is advisory by construction (the executor has no reference to it).

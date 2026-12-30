@@ -29,6 +29,7 @@ repo tracks only the shared plan, docs, and cross-repo scripts.
 | [`railgun-vendor`](https://github.com/mythdao-gh/railgun-vendor) | Vendored RAILGUN dependency chain (trustPolicy-clean) |
 | [`extbuild`](https://github.com/mythdao-gh/extbuild) | `@mythdao/ext-build` — MV3 extension build/zip helper |
 | [`messaging`](https://github.com/mythdao-gh/messaging) | Group messaging: interface, on-chain + native transports, proofs |
+| [`swap`](https://github.com/mythdao-gh/swap) | Wrapper-aware swaps: swap the inner token, not the wrapper (unwrap → swap → wrap, any venue, nested) |
 
 - **[MASTER-PLAN.md](./MASTER-PLAN.md)** — the living cross-repo plan.
   Start there.
