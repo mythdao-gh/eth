@@ -32,3 +32,6 @@ node_modules/
 pnpm-lock.yaml
 # wrapper-aware swaps package (2026-12-30)
 swap/
+# clear-signing packages (2026-12-30)
+preimage/
+clearsign/
