@@ -168,7 +168,31 @@ field :=
   , type: typeRef                 -- primitive | token | address | enum | list | struct
   , params: { … }                 -- type-specific (ticker, decimals, tokenPath, enum map…)
   , visible: always | optional | hidden }
+
+path := root segment*
+root := # | $ | @                 -- structured data | descriptor file | container
+segment := . name                -- named struct field
+         | . [index]             -- array/segment index (negative from the end)
+         | . []                  -- every element (a list)
+         | . [start:end]         -- **slice**: byte range of a bytes/string leaf,
+                                 --   or a range of a composite (inclusive start,
+                                 --   exclusive end, either may be omitted/negative)
 ```
+
+**Slices are part of the path grammar itself** (not only an ERC-7730
+formatter), so every consumer (field path, `params` path such as `tokenPath`, a
+predicate's argument path, `descriptorOf`'s scope path) accepts a slice
+uniformly. Two things this buys:
+
+- **Accurate byte positions/lengths across differing structures.** A digest or
+  an address embedded at byte 12..32 of a 32-byte word is `#.args.[0].[12:32]`;
+  the same value inside a differently shaped tuple is reached by a different
+  path that ends in the same slice. The interpreter renders the slice (and,
+  with the `sliceView` param, the range itself — `bytes 12–32 of arg 0` — so the
+  reader sees the position, not only the value).
+- **`len(path)`** is a value formatter: the byte length of a leaf or the element
+  count of a composite, so a `bytes` field's length can be displayed and
+  checked without decoding it.
 
 `typeRef` is a **closed** set (R-4 keeps it small so Solidity can interpret the
 same tree): `uint`, `int`, `address`, `bool`, `bytes`, `string`, `token` (with
@@ -188,19 +212,31 @@ refuse**:
 - `units(path, symbol, decimals)` — display scaling;
 - `domain(tagExact = 0x01)` — the root must be this composite kind;
 - **`descriptorOf(scope)`** — the descriptor being interpreted must be the one
-  the named contract pins: `scope` is `this` (the contract enforcing the call)
-  or another contract's address (a shared descriptor used by a second contract —
-  e.g. a common calldata descriptor a token/aggregator/route references). The
-  predicate does **not** carry the hash value; it names the contract and the
-  interpreter looks the pinned hash up (`descriptorHash()` on that contract, or
-  the chain-side `PreimageLib` constant the contract reads). The check is
+  the named contract pins. `scope` is **`this`**, a **contract address
+  literal**, or — **path-bindable** — a **path** into the data whose node
+  resolves to a contract address (the data itself names the contract whose
+  descriptor applies, e.g. a route step's target). The predicate does **not**
+  carry the hash value; it names the contract and the interpreter looks the
+  pinned hash up (`descriptorHash()` on that contract, or the chain-side
+  `PreimageLib` constant the contract reads). The check is
   `H(this DSL) == pinnedDescriptorHash`, run **both** on the device (before
-  rendering) and in the contract (as the transaction executes, §3.3).
+  rendering) and in the contract (as the transaction executes, §3.3). A path
+  scope that does not resolve to an address is a refusal (`BadScope`), never a
+  guess.
 
   Naming the contract rather than embedding the hash is deliberate: a DSL that
   contained its own hash would have to solve `H(dsl) == hash-in-dsl` (a fixed
   point) — infeasible. Naming the source keeps the descriptor content free and
   the check total.
+- **`digestOf(path, what, target)`** — a digest **in the data** must be that of
+  a **contract**: `what ∈ { codeHash, descriptorHash }` and `target` is a
+  contract address (literal or a path resolving to one). The interpreter reads
+  the contract's identity (`codeHash` from the chain, `descriptorHash()` from
+  the contract) and checks the digest at `path` equals it, so the signer can
+  confirm that the digest the call references is really that contract's — and a
+  contract can re-check the same at its entry point (§3.3). This is how a
+  signed payload that embeds a target's code hash / descriptor hash is pinned
+  to the expected contract rather than trusted as an opaque 32-byte value.
 
 A descriptor whose predicates fail is **not rendered**: the signer sees the raw
 digest and a refusal, never a reassuring label.
@@ -236,14 +272,21 @@ verifies its descriptor at its entry point, not merely offline:
 
 ```solidity
 // in the entry point, before the effect:
-PreimageLib.requireDescriptorFor(dsl, address(this));   // H(dsl) == descriptorHash()
-PreimageLib.requireDescriptorFor(dsl, otherContract);   // descriptorOf(other)
+PreimageLib.requireDescriptorFor(dsl, address(this));         // descriptorOf(this)
+PreimageLib.requireDescriptorFor(dsl, otherContract);         // descriptorOf(other)
+PreimageLib.requireDescriptorFor(dsl, targetFromPath);        // descriptorOf(path)
+PreimageLib.requireContractDigest(preimage, path, what, target); // digestOf(path, what, target)
 ```
 
 `requireDescriptorFor` reverts `DescriptorMismatch(expected, got)` on a
-mismatch. So a signature produced under a *wrong* descriptor does not merely
-look wrong — the contract refuses the call. Two independent bindings make
-"signing with the wrong descriptor fails":
+mismatch and `requireContractDigest` reverts `DigestMismatch(path, expected,
+ got)`; both are in the `PreimageLib` helper (§6.1). So a signature produced
+under a *wrong* descriptor does not merely look wrong — the contract refuses
+the call. And a digest in the data that names a contract must be that
+contract's own (code hash or descriptor hash), verified at signing and again at
+entry.
+
+Two independent bindings make "signing with the wrong descriptor fails":
 
 - **the signed digest covers the descriptor hash** — the digest the signer
   signs includes `H(dsl)` (the preimage digest binds the descriptor, or the
@@ -355,6 +398,12 @@ library PreimageLib {
     function requireDescriptor(bytes calldata dsl, bytes32 pinnedDslHash) internal pure;
     /// Re-check the descriptor against a contract's pinned hash, as the tx runs.
     function requireDescriptorFor(bytes calldata dsl, address source) internal view;
+    /// The descriptor a PATH in the data names (path-bindable descriptorOf).
+    function requireDescriptorForPath(bytes calldata dsl, bytes calldata preimage, bytes calldata path) internal view;
+    /// A digest in the data must be the named contract's codeHash / descriptorHash.
+    function requireContractDigest(bytes calldata preimage, bytes calldata path, uint8 what, address target) internal view;
+    /// Read a slice `[start:end]` of a node (accurate byte positions/lengths).
+    function slice(bytes calldata preimage, bytes calldata path, uint32 start, uint32 end) internal pure returns (bytes memory);
     /// The digest a signer signs: binds the preimage AND the descriptor hash.
     function signedDigest(bytes calldata preimage, bytes calldata dsl) internal pure returns (bytes32);
 }
@@ -396,9 +445,9 @@ a one-line assert plus the pinned hash.
 | id | milestone | done when |
 | --- | --- | --- |
 | C-0 | **the encoding** — `spec/preimage.md` (node shape, length encoding, tag bytes, canonical hash), `rust/preimage` (`no_std`) decode/encode/hash, `solidity/PreimageLib.sol` | forge + rust tests: round-trip every shape; leaf/composite tag separation; deep nesting; malformed (over-long len, truncated, zero parts) rejected; pinned cross-language vectors |
-| C-1 | **the DSL + IR** — `spec/dsl.md`, `spec/ir.md`, the compiler (`erc7730-to-dsl`) | ERC-7730 v2 corpus compiles (or fails with a typed error); path/slice/`@`-root coverage; `interpolatedIntent`; the `descriptorOf(scope)` predicate emitted for every compiled descriptor; a golden-descriptor suite |
+| C-1 | **the DSL + IR** — `spec/dsl.md`, `spec/ir.md`, the compiler (`erc7730-to-dsl`) | ERC-7730 v2 corpus compiles (or fails with a typed error); path/slice/`@`-root coverage (slices are path grammar); `interpolatedIntent`; the `descriptorOf(scope)` predicate emitted for every compiled descriptor, `scope` accepting `this`/literal/path; `digestOf(path, what, target)`; a golden-descriptor suite |
 | C-2 | **the Rust interpreter** — decode → verify digest → walk DSL → display tree | a golden display for every descriptor shape; a wrong preimage refused; predicates refuse not render; `no_std` build green |
-| C-3 | **the Solidity helper** — `PreimageLib` + `requireDescriptor` / `requireDescriptorFor` / `signedDigest`, pinned vectors, differential fuzz vs Rust | `digest`/`hashNode` byte-identical to Rust; gas bounded; a contract asserting a DSL hash refuses a swapped DSL; a validly signed call with a different (friendlier) descriptor reverts `DescriptorMismatch`; `descriptorOf(other)` accepts a shared descriptor and rejects a mismatched one; `signedDigest` binds the descriptor hash |
+| C-3 | **the Solidity helper** — `PreimageLib` + `requireDescriptor` / `requireDescriptorFor` / `requireDescriptorForPath` / `requireContractDigest` / `slice` / `signedDigest`, pinned vectors, differential fuzz vs Rust | `digest`/`hashNode` byte-identical to Rust; gas bounded; a contract asserting a DSL hash refuses a swapped DSL; a validly signed call with a different (friendlier) descriptor reverts `DescriptorMismatch`; `descriptorOf(other)` accepts a shared descriptor and rejects a mismatched one; `descriptorOf(path)` resolves a contract from the data, rejects a non-address; `digestOf` checks a digest against the target's codeHash/descriptorHash; a slice of a leaf returns the exact byte range; `signedDigest` binds the descriptor hash |
 | C-4 | **the Lean model + proofs** — `DslSpec` (machine, generated `Step`) + `DslProofs`; conformance traces | decoder totality/termination, hash-confusion, render soundness proved (no `sorry`); trace replay 100% |
 | C-5 | **EIP-712** — typed data → preimage tree + domain `@`-root; `signTypedData` clear-sign path | a 712 struct renders the same as its calldata twin; the domain fields show; a tampered message digest refused |
 | C-6 | **integration** — floret wallet-host render; the websites clear-sign panel; `contract-api`/`flow` attach; every contract's entry points call `PreimageLib`; pico-evm when free | floret signs a contract call after showing the field list; the panel renders the same display for the same input; pico-evm links the `no_std` crate (deferred until it is free) |
@@ -420,9 +469,17 @@ Order: C-0 → C-1 → C-2 → C-3 → C-4 → C-5 → C-6 (C-2/C-3 can overlap 
   the descriptor is the one the contract pinned (hash) — otherwise hidden fields
   are a phishing vector. Default: show, `hidden` only allowed with a pinned-hash
   descriptor.
-- **Path slices into variable-length bytes** — ERC-7730 allows `[0:20]`; the
-  preimage tree must keep the bytes node addressable by slice (a leaf's bytes are
-  sliced at interpret time). Lean model: `Slice` on a `Leaf`.
+- **Slices are path grammar** — `[start:end]` on a bytes/string leaf (or a
+  composite range), with negative-from-end and omitted bounds; the interpreter
+  renders the range too (`sliceView`) so byte positions/lengths are visible
+  across differing surrounding structures, and `len(path)` gives the length.
+  Lean model: `Slice` on a `Leaf`/composite; a slice past the end is a typed
+  error, not a clamp.
+- **Path-bindable `descriptorOf` / `digestOf`** — a scope/target path may name a
+  contract in the data; a path that does not resolve to an address is a refusal
+  (`BadScope`), never a guess. The on-chain re-check (`requireDescriptorForPath`)
+  resolves the same path with the same interpreter rules so the device and the
+  contract cannot disagree about which contract the data names.
 - **Who pins the `dslHash`** — a contract constant (no upgrade) or a governance
   parameter (upgrade = new hash = re-review). The plan allows both; a governance
   set one follows the existing authority seam (`IGovernanceAuthority`).
