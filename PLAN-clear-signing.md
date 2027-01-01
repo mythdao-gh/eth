@@ -62,7 +62,11 @@ small interpreter implemented in Solidity (for the on-chain assertion), in Rust
   describes the meaning of a preimage's nodes in display terms (labels, units,
   intents, interpolations, checks). **The enforcing contract asserts the hash of
   the DSL**; the device interprets the DSL against the preimage. The contract
-  does not render anything — it pins the description.
+  does not render anything — it pins the description. **The DSL also carries a
+  `descriptorOf` predicate the contract verifies as the transaction runs**: a
+  signature made under a *different* (friendlier) descriptor fails, because the
+  contract re-checks the descriptor hash on-chain at the entry point, and the
+  signed digest covers the descriptor hash.
 - **R-3 — ERC-7730 and EIP-712 compatibility.** An existing ERC-7730 descriptor
   (v2: `context`/`metadata`/`display.formats`, path references `#`/`$`/`@`,
   formatters `tokenAmount`, `addressName`, `enum`, `date`, `calldata`…,
@@ -182,37 +186,82 @@ refuse**:
 - `sentinel(path, value)` — a node must equal a constant (e.g. `deadline == 0`
   means "no limit", shown as such);
 - `units(path, symbol, decimals)` — display scaling;
-- `domain(tagExact = 0x01)` — the root must be this composite kind.
+- `domain(tagExact = 0x01)` — the root must be this composite kind;
+- **`descriptorOf(scope)`** — the descriptor being interpreted must be the one
+  the named contract pins: `scope` is `this` (the contract enforcing the call)
+  or another contract's address (a shared descriptor used by a second contract —
+  e.g. a common calldata descriptor a token/aggregator/route references). The
+  predicate does **not** carry the hash value; it names the contract and the
+  interpreter looks the pinned hash up (`descriptorHash()` on that contract, or
+  the chain-side `PreimageLib` constant the contract reads). The check is
+  `H(this DSL) == pinnedDescriptorHash`, run **both** on the device (before
+  rendering) and in the contract (as the transaction executes, §3.3).
+
+  Naming the contract rather than embedding the hash is deliberate: a DSL that
+  contained its own hash would have to solve `H(dsl) == hash-in-dsl` (a fixed
+  point) — infeasible. Naming the source keeps the descriptor content free and
+  the check total.
 
 A descriptor whose predicates fail is **not rendered**: the signer sees the raw
 digest and a refusal, never a reassuring label.
 
-### 3.3 The contract asserts the DSL hash
+### 3.3 The contract asserts the DSL hash — and re-checks it as the tx runs
 
-The enforcing contract does not embed the DSL; it pins her **hash**:
+The enforcing contract does not embed the DSL; it pins **its hash**:
 
 ```solidity
 // IPreimageDescriptor (in eth/clearsign):
-function describe(bytes32 preimageDigest)
-    external view returns (bytes32 dslHash, address registry, uint32 version);
+interface IPreimageDescriptor {
+    /// The descriptor hash this contract pins (no owner, no upgrade path).
+    function descriptorHash() external view returns (bytes32);
+    /// Optional: the descriptor bytes' discovery hint (IPFS/URL); content is
+    /// still verified by `H(dsl) == descriptorHash()`.
+    function descriptorURI() external view returns (string memory);
+}
 ```
 
 and the transaction itself carries `(preimage, dsl)` or references them. Two
 shapes (both supported):
 
 1. **Inline**: the call includes `preimage` and `dsl` bytes; the contract
-   asserts `H(dsl) == descriptorHash` (a constant it pins, or a governance-set
-   parameter). The device interprets `dsl` against `preimage` and checks the
-   digest; an attacker cannot substitute a friendlier DSL because the hash
-   would not match.
-2. **Registry-backed**: the contract pins `dslHash`; the device fetches the DSL
-   from IPFS/its copy and verifies `H(dsl) == dslHash`; no registry is trusted for
-   the content, only for discovery.
+   asserts `H(dsl) == descriptorHash()`. The device interprets `dsl` against
+   `preimage` and checks the digest; an attacker cannot substitute a friendlier
+   DSL because the hash would not match.
+2. **Registry-backed**: the contract pins `descriptorHash()`; the device fetches
+   the DSL from IPFS/its copy and verifies `H(dsl) == descriptorHash()`; no
+   registry is trusted for the content, only for discovery.
+
+**Re-checked on-chain as the transaction goes.** A contract that clear-signs
+verifies its descriptor at its entry point, not merely offline:
+
+```solidity
+// in the entry point, before the effect:
+PreimageLib.requireDescriptorFor(dsl, address(this));   // H(dsl) == descriptorHash()
+PreimageLib.requireDescriptorFor(dsl, otherContract);   // descriptorOf(other)
+```
+
+`requireDescriptorFor` reverts `DescriptorMismatch(expected, got)` on a
+mismatch. So a signature produced under a *wrong* descriptor does not merely
+look wrong — the contract refuses the call. Two independent bindings make
+"signing with the wrong descriptor fails":
+
+- **the signed digest covers the descriptor hash** — the digest the signer
+  signs includes `H(dsl)` (the preimage digest binds the descriptor, or the
+  EIP-712 domain does), so a substituted descriptor produces a signature the
+  contract never accepted; and
+- **the entry point re-checks `H(dsl) == descriptorHash()`** — even a validly
+  signed `(preimage, otherDsl)` reverts `DescriptorMismatch` because the
+  contract pins the one descriptor it will accept.
+
+A **cross-contract** descriptor works the same way: `descriptorOf(other)` names
+another contract whose `descriptorHash()` is the pinned one — several contracts
+can share one descriptor by each pinning the same hash (or one pinning the
+other's), and changing any pin is a new hash, hence a new signed thing.
 
 The **descriptor hash is the whole trust anchor**: no owner, no upgrade path.
-If a contract's DSL changes, it changes the hash it asserts — which changes the
-digest of the call, which the signer re-reviews (the *same* mechanism as the
-preimage: a different description is a different signed thing).
+Changing a contract's DSL changes the hash it asserts (via a governance
+parameter, per the existing `IGovernanceAuthority` seam — which means a new
+hash to review, not a silent swap).
 
 ---
 
@@ -304,13 +353,24 @@ library PreimageLib {
     function hashNode(bytes calldata node) internal pure returns (bytes32);
     function digest(bytes calldata preimage) internal pure returns (bytes32);
     function requireDescriptor(bytes calldata dsl, bytes32 pinnedDslHash) internal pure;
+    /// Re-check the descriptor against a contract's pinned hash, as the tx runs.
+    function requireDescriptorFor(bytes calldata dsl, address source) internal view;
+    /// The digest a signer signs: binds the preimage AND the descriptor hash.
+    function signedDigest(bytes calldata preimage, bytes calldata dsl) internal pure returns (bytes32);
 }
 ```
 
+`requireDescriptorFor(dsl, source)` reads `type(IPreimageDescriptor).descriptorHash()`
+on `source` and reverts `DescriptorMismatch(expected, got)` unless
+`H(dsl) == expected`. `signedDigest` is the value the signer signs, so the
+signature covers the description as well as the data (a substituted descriptor
+is a different signed thing, and `requireDescriptorFor` also refuses it on-chain).
+
 Every contract that wants clear signing (flow, swap router, escrow, markets,
-wots, …) calls `PreimageLib` at its entry points, pinning the `dslHash` it
-asserts. A contract with no clear-signing surface keeps working; adding it is a
-one-line assert.
+wots, …) calls `PreimageLib` at its entry points, declaring
+`descriptorHash()` and calling `requireDescriptorFor(dsl, address(this))` before
+the effect. A contract with no clear-signing surface keeps working; adding it is
+a one-line assert plus the pinned hash.
 
 ### 6.2 UIs
 
@@ -336,9 +396,9 @@ one-line assert.
 | id | milestone | done when |
 | --- | --- | --- |
 | C-0 | **the encoding** — `spec/preimage.md` (node shape, length encoding, tag bytes, canonical hash), `rust/preimage` (`no_std`) decode/encode/hash, `solidity/PreimageLib.sol` | forge + rust tests: round-trip every shape; leaf/composite tag separation; deep nesting; malformed (over-long len, truncated, zero parts) rejected; pinned cross-language vectors |
-| C-1 | **the DSL + IR** — `spec/dsl.md`, `spec/ir.md`, the compiler (`erc7730-to-dsl`) | ERC-7730 v2 corpus compiles (or fails with a typed error); path/slice/`@`-root coverage; `interpolatedIntent`; a golden-descriptor suite |
+| C-1 | **the DSL + IR** — `spec/dsl.md`, `spec/ir.md`, the compiler (`erc7730-to-dsl`) | ERC-7730 v2 corpus compiles (or fails with a typed error); path/slice/`@`-root coverage; `interpolatedIntent`; the `descriptorOf(scope)` predicate emitted for every compiled descriptor; a golden-descriptor suite |
 | C-2 | **the Rust interpreter** — decode → verify digest → walk DSL → display tree | a golden display for every descriptor shape; a wrong preimage refused; predicates refuse not render; `no_std` build green |
-| C-3 | **the Solidity helper** — `PreimageLib` + `assertDsl`, pinned vectors, differential fuzz vs Rust | `digest`/`hashNode` byte-identical to Rust; gas bounded; a contract asserting a DSL hash refuses a swapped DSL |
+| C-3 | **the Solidity helper** — `PreimageLib` + `requireDescriptor` / `requireDescriptorFor` / `signedDigest`, pinned vectors, differential fuzz vs Rust | `digest`/`hashNode` byte-identical to Rust; gas bounded; a contract asserting a DSL hash refuses a swapped DSL; a validly signed call with a different (friendlier) descriptor reverts `DescriptorMismatch`; `descriptorOf(other)` accepts a shared descriptor and rejects a mismatched one; `signedDigest` binds the descriptor hash |
 | C-4 | **the Lean model + proofs** — `DslSpec` (machine, generated `Step`) + `DslProofs`; conformance traces | decoder totality/termination, hash-confusion, render soundness proved (no `sorry`); trace replay 100% |
 | C-5 | **EIP-712** — typed data → preimage tree + domain `@`-root; `signTypedData` clear-sign path | a 712 struct renders the same as its calldata twin; the domain fields show; a tampered message digest refused |
 | C-6 | **integration** — floret wallet-host render; the websites clear-sign panel; `contract-api`/`flow` attach; every contract's entry points call `PreimageLib`; pico-evm when free | floret signs a contract call after showing the field list; the panel renders the same display for the same input; pico-evm links the `no_std` crate (deferred until it is free) |
@@ -366,6 +426,16 @@ Order: C-0 → C-1 → C-2 → C-3 → C-4 → C-5 → C-6 (C-2/C-3 can overlap 
 - **Who pins the `dslHash`** — a contract constant (no upgrade) or a governance
   parameter (upgrade = new hash = re-review). The plan allows both; a governance
   set one follows the existing authority seam (`IGovernanceAuthority`).
+- **The `descriptorOf` predicate names a contract, not a hash** — embedding its
+  own hash would be a fixed point (`H(dsl)` inside the bytes being hashed). The
+  interpreter reads the pin from the named contract (`descriptorHash()`), so the
+  check is total and the descriptor content is free. A contract whose
+  `descriptorHash()` changes under a pending transaction is re-checked at entry
+  (the entry-point `requireDescriptorFor` is the authority, not a cached value).
+- **Cross-contract sharing** — two contracts may pin the same descriptor hash
+  (shared calldata descriptor) or one may point at the other via
+  `descriptorOf(other)`; the signed digest binds the descriptor hash either way,
+  so a descriptor swap is always a different signed thing.
 - **Lean library footprint** — `magma2` keeps Lean core-only (no mathlib) in its
   `MagmaSpec`; this plan follows it (`DslSpec` core-only) so `lake build` is
   fast and the pico-evm/codespace footprint is small.
