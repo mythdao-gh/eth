@@ -1,0 +1,379 @@
+# PLAN: clear signing — nested preimages, descriptive DSL, on-device interpretation
+
+Status: **DRAFT v1 — for review** · 2026-12-30 · scope: new package `eth/preimage`
+(`mythdao-gh/preimage`) + `eth/clearsign` (`mythdao-gh/clearsign`) + interpreters in
+Rust/Solidity/Lean + UI integration (floret, pico-evm, the websites' contract pages)
+
+**One-line:** a signer must be able to *see* what it signs. This plan builds the
+missing half of that: a **self-describing nested preimage** encoding any data a
+signature commits to (a calldata, an EIP-712 message, a flow, a struct), a **DSL
+that says what the preimage means** (written by the contract that enforces it and
+asserted *by hash* on-chain), an **on-device interpreter** that renders the DSL
+against the preimage, and **ERC-7730 / EIP-712 compatibility** so existing
+descriptors and typed data work unchanged. The DSL is interpreted by the same
+small interpreter implemented in Solidity (for the on-chain assertion), in Rust
+(on the device), and modelled in Lean (the proof).
+
+---
+
+## 0. What exists today (measured 2026-12-30)
+
+### 0.1 The signing surfaces and what a signer can currently see
+
+| where | signs | what the signer sees today |
+| --- | --- | --- |
+| `floret` (`src/modules/eip1193.js`, `ethereum.js`) | `eth_sign`, `personal_sign`, `eth_signTypedData*`, `eth_signTransaction`, `eth_sendTransaction` | the raw hex or the raw EIP-712 JSON — the wallet host signs a **digest** and displays it as a hex blob |
+| `floret` `src/txtx` (`SPEC-txtx.md`) | a rewritten tx (`toUserOp`, `toSafeCall`, `viaErc8009`) | the rewrite shape, not the semantics of the inner calldata |
+| `floret` `src/runtime/user-activation.js` | (gating) | a user-activation gate, not a meaning check |
+| `eth/flow/src/FlowDeflator.sol` | a GKE1-I `InflatedFlow` (typed-data-only) | the flow's *declared types + string values* are on-chain, so `FlowDeflator` re-encodes and executes — but there is no on-device renderer; a wallet shows the 712 JSON |
+| `eth/encoding` (`encode.ts`, `inflate.ts`) | GKE1 flows | `inflate` decodes `$abi`/`$bytes` to typed calls and fails on undecodable blobs — the closest thing to "must-review data" today |
+| `eth/contract-api/src/core/flow.ts` | GKE1 steps (`call`, `await`, `sign712`) | typed steps; `sign712` shows the raw typed data |
+| `eth/refuje/src/RefujeSigner.sol` | WOTS+C preimages `keccak256(abi.encode(priv, i))` | raw hashes; the preimage format is implicit in the contract |
+| `pico-evm` (device EVM) | EVM bytecode | the bytecode is the program; it has no notion of a *description* |
+| `magma` (`magma2/docs/bytecode-spec.md`, `formal/magma/MagmaSpec/Machine.lean`) | Magma ISA | an op `0x07 HASH` over registers and a Lean model with a `hashParts` extern — a **formal-model precedent** for an interpreter, not a clear-signing system |
+
+### 0.2 What is missing (the gap this closes)
+
+1. **No encoding for "what this hash commits to".** A signature commits to a
+   digest; the preimage is an opaque byte blob (calldata) or a JSON message.
+   Nothing lets a signer walk a *nested* preimage as a tree.
+2. **No on-chain statement of meaning.** Contracts assert digests; nothing
+   associates a digest with a *machine-readable description* that a device can
+   interpret, and nothing lets the contract state that association in a way the
+   device can trust (by hash, not by a mutable registry).
+3. **No shared interpreter.** ERC-7730 descriptors exist in the abstract but
+   nothing here interprets them on-device, and there is no compact DSL of our
+   own that a device (pico-evm, a browser, a chain fallback) can run.
+4. **No proofs.** The workspace's formal-methods precedent (`magma2`'s Lean
+   `MagmaSpec` + generated `Step.lean` + conformance traces; `pico-evm`'s
+   `docs/plans/lean-proof-tasks`) is the template for proving an interpreter
+   correct — nothing like it exists for a display/decoding interpreter.
+
+---
+
+## 1. Requirements
+
+- **R-1 — nested preimage encoding.** A preimage is a **tree** with two node
+  shapes: a *raw bytes* node (initial byte `0x00`, a length, then the bytes) and
+  a *hash-of-parts* node (any other initial byte, a length, then that many
+  nested nodes concatenated). Decoding yields the tree, not a flat blob; hashing
+  a node is defined so the digest the chain asserts is a function of the tree.
+- **R-2 — a DSL that says what it means.** A DSL (a small typed term language)
+  describes the meaning of a preimage's nodes in display terms (labels, units,
+  intents, interpolations, checks). **The enforcing contract asserts the hash of
+  the DSL**; the device interprets the DSL against the preimage. The contract
+  does not render anything — it pins the description.
+- **R-3 — ERC-7730 and EIP-712 compatibility.** An existing ERC-7730 descriptor
+  (v2: `context`/`metadata`/`display.formats`, path references `#`/`$`/`@`,
+  formatters `tokenAmount`, `addressName`, `enum`, `date`, `calldata`…,
+  `interpolatedIntent`) must be usable as a DSL *source*: either compiled into
+  the DSL or interpreted natively. EIP-712 typed data must be decodable by the
+  same preimage tree (struct → hash-of-parts), so `signTypedData` gets a clear
+  display from the same machinery.
+- **R-4 — interpreters in Rust and Solidity with Lean proofs.** One DSL
+  semantics implemented in Rust (the device/interpreter side) and in Solidity
+  (the on-chain assertion side), with a Lean model that proves the two agree
+  (the `magma2` pattern: DSL → generated opcode table + `step`, hand-written
+  machine model, conformance traces replayed in Lean) — and proofs of the
+  properties the signer relies on (decoder totality/termination, render soundness,
+  no-hash-confusion, preimage-tree injectivity).
+- **R-5 — integration.** UIs (floret wallet host, pico-evm when free, in-page
+  frontends on the websites contract pages) and contracts (a helper library used
+  in every contract here: assert the DSL hash + expose the preimage/DSL pair).
+
+---
+
+## 2. The nested preimage (R-1)
+
+### 2.1 The encoding
+
+A preimage is a byte string decoded into a **tree**:
+
+```text
+node :=
+  0x00 ‖ len ‖ bytes          -- raw bytes (len = uvarint / u64 LE? see §2.2)
+  b    ‖ len ‖ node_1 … node_n -- b != 0x00: hash-of-parts; len = n (segment count)
+```
+
+- **First byte `0x00`** ⇒ raw bytes: the following length is the byte count and
+  the payload follows verbatim. This is the leaf.
+- **Any other first byte `b`** ⇒ a composite: `b` is the *domain tag* (so
+  different kinds of composites can never collide), the length is the **number
+  of nested segments**, and the segments are concatenated in order. Each segment
+  is itself a node (leaf or composite), so nesting is arbitrary.
+- The tag byte is kept in the hash: a leaf and a composite of the same bytes
+  hash differently, and two composites with different tags hash differently.
+
+```text
+hash(leaf(0x00, bytes))        = H(0x00 ‖ len ‖ bytes)
+hash(composite(tag=b, parts))  = H(b ‖ len ‖ hash(parts[0]) ‖ … ‖ hash(parts[n-1]))
+```
+
+The **digest the chain asserts** is the root hash of the tree. Given the
+preimage, the device recomputes it and checks it equals the asserted digest
+before interpreting — a wrong preimage is rejected, not rendered.
+
+### 2.2 Length and count encoding (to decide in review)
+
+Two candidates, both unambiguous:
+
+- **A — `uvarint` (LEB128)**: compact, streamable, self-delimiting; a decoder
+  must bound the length against the input size (a `len` larger than the
+  remaining bytes is invalid, not a large allocation).
+- **B — fixed `u64` little-endian**: 8 bytes, simpler to model in Lean and to
+  assert in Solidity (no varint loop in the on-chain helper), at +7 bytes per
+  node.
+
+**Recommendation: B for the hash (fixed width, cheap in Solidity) and A is
+allowed for a *wire* form that is expanded to the tree before hashing.** The
+canonical hash form pins one width so no two encodings hash the same tree.
+
+### 2.3 Why this shape serves the rest
+
+- A **calldata** is `composite(tag=0x01, [selector(leaf), args…])`.
+- An **EIP-712 struct** is a composite whose parts are its encoded fields (in
+  EIP-712 type order), so the same tree holds both.
+- A **flow** (GKE1) is a composite of its steps; a **WOTS+C preimage** is a leaf.
+- The DSL (§3) addresses nodes by **path** (like ERC-7730's `#.a.b.[0]`), which
+  is exactly a walk down the composite's segments.
+
+---
+
+## 3. The DSL: what the preimage means (R-2)
+
+### 3.1 What the DSL is
+
+A small typed term language with one job: **describe how to display the nodes of
+a preimage**. It is not a general programming language and cannot compute hashes
+or call contracts.
+
+```text
+descriptor :=
+  { version: u16
+  , root: path                    -- which node the description starts at
+  , types: [type]                 -- reusable field descriptions (shared)
+  , format: format }              -- the display for the root
+
+format :=
+  { intent: text                  -- "Send", "Approve", "Wrap"
+  , intentInterpolated: text?     -- "Send {amount} to {to}" (ERC-7730-style)
+  , fields: [field] }
+
+field :=
+  { path: path                    -- #.to, #.args.[0], @.value, $.meta.const
+  , type: typeRef                 -- primitive | token | address | enum | list | struct
+  , params: { … }                 -- type-specific (ticker, decimals, tokenPath, enum map…)
+  , visible: always | optional | hidden }
+```
+
+`typeRef` is a **closed** set (R-4 keeps it small so Solidity can interpret the
+same tree): `uint`, `int`, `address`, `bool`, `bytes`, `string`, `token` (with
+`decimals`/`ticker`), `date`, `enum`, `amount`, `struct`, `list`. That is a
+subset of ERC-7730's formatter list (§4 compiles the rest into leaves or
+rejects).
+
+### 3.2 Semantic checks the DSL may state (the "meaning" part)
+
+Beyond labels, the DSL states **predicates the device must show as true or
+refuse**:
+
+- `eq(pathA, pathB)` — two nodes must be identical (e.g. `amountOutMinimum` is
+  what the user saw);
+- `sentinel(path, value)` — a node must equal a constant (e.g. `deadline == 0`
+  means "no limit", shown as such);
+- `units(path, symbol, decimals)` — display scaling;
+- `domain(tagExact = 0x01)` — the root must be this composite kind.
+
+A descriptor whose predicates fail is **not rendered**: the signer sees the raw
+digest and a refusal, never a reassuring label.
+
+### 3.3 The contract asserts the DSL hash
+
+The enforcing contract does not embed the DSL; it pins her **hash**:
+
+```solidity
+// IPreimageDescriptor (in eth/clearsign):
+function describe(bytes32 preimageDigest)
+    external view returns (bytes32 dslHash, address registry, uint32 version);
+```
+
+and the transaction itself carries `(preimage, dsl)` or references them. Two
+shapes (both supported):
+
+1. **Inline**: the call includes `preimage` and `dsl` bytes; the contract
+   asserts `H(dsl) == descriptorHash` (a constant it pins, or a governance-set
+   parameter). The device interprets `dsl` against `preimage` and checks the
+   digest; an attacker cannot substitute a friendlier DSL because the hash
+   would not match.
+2. **Registry-backed**: the contract pins `dslHash`; the device fetches the DSL
+   from IPFS/its copy and verifies `H(dsl) == dslHash`; no registry is trusted for
+   the content, only for discovery.
+
+The **descriptor hash is the whole trust anchor**: no owner, no upgrade path.
+If a contract's DSL changes, it changes the hash it asserts — which changes the
+digest of the call, which the signer re-reviews (the *same* mechanism as the
+preimage: a different description is a different signed thing).
+
+---
+
+## 4. ERC-7730 and EIP-712 compatibility (R-3)
+
+- **ERC-7730 v2 → DSL.** A *compiler* (`compiler/erc7730-to-dsl`) reads a
+  descriptor (schema `erc7730-v2`), resolves `includes`, matches the function
+  signature to a selector, maps paths (`#`, `$`, `@`, slices), maps formatters
+  to `typeRef`s: `tokenAmount`→`token`, `addressName`→`address`,
+  `enum`→`enum`, `date`→`date`, `calldata`→`struct` (nested descriptor),
+  `amount`→`amount`, and compiles `interpolatedIntent` into the DSL's
+  `intentInterpolated`. Unsupported formatters are a **compile error**, not a
+  raw pass-through — a descriptor that uses a formatter we cannot render is not
+  silently half-rendered.
+- **The DSL is a superset of what ERC-7730 v2 needs for our contracts**, and
+  the compiler is the test gate: the ERC-7730 corpus (the registry's own
+  descriptors) must compile and round-trip.
+- **EIP-712.** Typed data is converted into the preimage tree: a struct is a
+  composite whose parts are the field encodings in `types` order; `bytes`/
+  `string` are leaves; arrays are composites of their elements. The 712 domain
+  becomes a `@`-rooted part (like ERC-7730's container values). This lets
+  `eth_signTypedData*` clear-sign through the same interpreter and the same DSL.
+- **Two roots, one interpreter**: `root` is `#` (structured data, ERC-7730) or
+  `@` (container: the transaction's `to`/`value`/`chainId`); the DSL's path
+  syntax matches ERC-7730's exactly (dot notation, `[index]`/`[start:end]`
+  slices).
+
+---
+
+## 5. Interpreters and proofs (R-4)
+
+### 5.1 One semantics, three implementations
+
+A single **DSL-IR** (the compiler's output, a tiny opcode/term table) is the
+source of truth — the `magma2` pattern:
+
+| artifact | role |
+| --- | --- |
+| `spec/dsl.md` + `spec/ir.md` | the normative grammar and the IR opcode table |
+| `rust/` (a `no_std` crate, `#![no_std]` so pico-evm can link it) | the device interpreter: decode preimage, verify digest, walk the DSL, render a display tree |
+| `solidity/` (`PreimageLib.sol`, `DslHash.sol`) | the on-chain side: encode/decode the tree, hash a node, assert a DSL hash — the **helper library used in every contract** |
+| `lean/` (`DslSpec/`, `DslProofs/`) | the Lean 4 model: machine model hand-written, opcode table + `step` **generated** from the IR, `run` fuel-bounded, conformance traces replayed (`lake exe dsldsl-check traces`) |
+
+The Lean model reuses the `magma2` shape exactly (`MagmaSpec/Machine.lean`
+hand-written, `Step.lean` generated, `MagmaProofs/Basic.lean` proved invariants,
+`traces/` from the Rust evaluator with the oracle table replayed in Lean). The
+`Env` externs abstract the hash (to be modelled as a random oracle in later
+proof work, exactly as magma's ADR-1 says).
+
+### 5.2 What is proved (Lean), and in what order
+
+1. **Decoder totality + termination** — `decode` on any byte string either
+   returns a tree that re-encodes to the same bytes (round-trip) or a typed
+   error; no unbounded recursion (fuel/structural recursion on remaining input).
+2. **Hash injectivity shape / no confusion** — leaf and composite hashes cannot
+   collide *structurally* (different tags), and the tree hash is a function only
+   of the canonical form (length width pinned).
+3. **Render soundness** — every field the interpreter draws comes from a path
+   that exists in the preimage (no invention), and a `visible: always` field is
+   never dropped; a failed predicate refuses rather than renders.
+4. **Rust ↔ Lean agreement** — the trace replay (`lake exe dsldsl-check`) over
+   the exported scenarios (the magma conformance model).
+5. **Solidity ↔ Lean agreement on the assertion side** — the Solidity
+   `hashNode`/`assertDsl` agrees with the Lean model on the same vectors
+   (forge tests with pinned vectors + a differential fuzz against a Rust
+   `no_std` build).
+6. **Random-oracle hash assumptions** (later, per magma ADR-1) — collision
+   resistance of `H` stated as an assumption, not proved.
+
+### 5.3 Gas/size budget (Solidity)
+
+The on-chain helper does **not interpret the DSL**: it only decodes the tree to
+recompute the digest and compares `H(dsl)` to the pinned constant. So the
+Solidity side is a hash verifier (small, bounded), not a renderer — this is the
+whole reason the assertion is *by hash*.
+
+---
+
+## 6. Integration (R-5)
+
+### 6.1 Contracts — the helper library in every contract
+
+`eth/clearsign/src/PreimageLib.sol` (the "helper library used in all contracts
+here"):
+
+```solidity
+// hash a preimage tree node (canonical) / assert a descriptor
+library PreimageLib {
+    function hashNode(bytes calldata node) internal pure returns (bytes32);
+    function digest(bytes calldata preimage) internal pure returns (bytes32);
+    function requireDescriptor(bytes calldata dsl, bytes32 pinnedDslHash) internal pure;
+}
+```
+
+Every contract that wants clear signing (flow, swap router, escrow, markets,
+wots, …) calls `PreimageLib` at its entry points, pinning the `dslHash` it
+asserts. A contract with no clear-signing surface keeps working; adding it is a
+one-line assert.
+
+### 6.2 UIs
+
+| surface | what changes |
+| --- | --- |
+| **floret** (`src/modules/eip1193.js`, `ethereum.js`, `runtime/wallet-host.js`) | before signing `eth_signTransaction`/`eth_sendTransaction`/`eth_signTypedData*`, fetch/decode the preimage + DSL, run the Rust interpreter (WASM in the wallet host), and render the field list instead of the raw digest. `eth_sign` on a digest with a known preimage shows the meaning; with none, shows the digest (no invention). |
+| **pico-evm** (device EVM) | the same `no_std` Rust interpreter links into the firmware so a hardware signer can clear-sign without a host; a `CLEARSIGN` host call with the display tree. **Deferred while pico-evm is busy** (§7). |
+| **websites contract pages** (`projects/contracts/site/src/mini.js`) | a "clear-sign preview" panel: given a `to` + calldata (or a 712 message) and the descriptor, render the same field list via the WASM interpreter — the in-page UI. |
+| **`contract-api`** | a `clearsign` helper next to `flow.ts` that attaches `(preimage, dsl)` to a GKE1 flow's `sign712` step. |
+
+### 6.3 The flow/swap ties
+
+- `eth/flow` already has the "must-review typed data" idea (`InflatedFlow`);
+  the DSL is the *display* half: a flow step's `sign712` carries the preimage
+  tree and the DSL, so the wallet renders the flow's steps.
+- `eth/swap`'s `swapPath` (a `Step[]`) is a natural preimage composite: the
+  route the user signs is the tree, the DSL labels each leg.
+
+---
+
+## 7. Milestones
+
+| id | milestone | done when |
+| --- | --- | --- |
+| C-0 | **the encoding** — `spec/preimage.md` (node shape, length encoding, tag bytes, canonical hash), `rust/preimage` (`no_std`) decode/encode/hash, `solidity/PreimageLib.sol` | forge + rust tests: round-trip every shape; leaf/composite tag separation; deep nesting; malformed (over-long len, truncated, zero parts) rejected; pinned cross-language vectors |
+| C-1 | **the DSL + IR** — `spec/dsl.md`, `spec/ir.md`, the compiler (`erc7730-to-dsl`) | ERC-7730 v2 corpus compiles (or fails with a typed error); path/slice/`@`-root coverage; `interpolatedIntent`; a golden-descriptor suite |
+| C-2 | **the Rust interpreter** — decode → verify digest → walk DSL → display tree | a golden display for every descriptor shape; a wrong preimage refused; predicates refuse not render; `no_std` build green |
+| C-3 | **the Solidity helper** — `PreimageLib` + `assertDsl`, pinned vectors, differential fuzz vs Rust | `digest`/`hashNode` byte-identical to Rust; gas bounded; a contract asserting a DSL hash refuses a swapped DSL |
+| C-4 | **the Lean model + proofs** — `DslSpec` (machine, generated `Step`) + `DslProofs`; conformance traces | decoder totality/termination, hash-confusion, render soundness proved (no `sorry`); trace replay 100% |
+| C-5 | **EIP-712** — typed data → preimage tree + domain `@`-root; `signTypedData` clear-sign path | a 712 struct renders the same as its calldata twin; the domain fields show; a tampered message digest refused |
+| C-6 | **integration** — floret wallet-host render; the websites clear-sign panel; `contract-api`/`flow` attach; every contract's entry points call `PreimageLib`; pico-evm when free | floret signs a contract call after showing the field list; the panel renders the same display for the same input; pico-evm links the `no_std` crate (deferred until it is free) |
+
+Order: C-0 → C-1 → C-2 → C-3 → C-4 → C-5 → C-6 (C-2/C-3 can overlap once C-0/C-1 land; C-4 starts when C-1's IR is frozen).
+
+---
+
+## 8. Risks and open questions
+
+- **Length encoding** (§2.2): fixed `u64` (recommended) vs varint; the wire form
+  may allow varint, the canonical hash form pins one.
+- **Tag byte space**: `0x00` = raw bytes; `0x01` = calldata; `0x02` = EIP-712
+  struct; `0x03` = flow; `0x04` = swap route; the rest reserved. A table in the
+  spec, extended only by a versioned doc; an unknown tag is a decode error (never
+  a guess).
+- **ERC-7730 `visible: hidden`** — a descriptor may hide a field. The device
+  must still enforce R-2's "no invention": a hidden field is *omitted* only if
+  the descriptor is the one the contract pinned (hash) — otherwise hidden fields
+  are a phishing vector. Default: show, `hidden` only allowed with a pinned-hash
+  descriptor.
+- **Path slices into variable-length bytes** — ERC-7730 allows `[0:20]`; the
+  preimage tree must keep the bytes node addressable by slice (a leaf's bytes are
+  sliced at interpret time). Lean model: `Slice` on a `Leaf`.
+- **Who pins the `dslHash`** — a contract constant (no upgrade) or a governance
+  parameter (upgrade = new hash = re-review). The plan allows both; a governance
+  set one follows the existing authority seam (`IGovernanceAuthority`).
+- **Lean library footprint** — `magma2` keeps Lean core-only (no mathlib) in its
+  `MagmaSpec`; this plan follows it (`DslSpec` core-only) so `lake build` is
+  fast and the pico-evm/codespace footprint is small.
+- **pico-evm is busy** — the device integration (C-6) is listed but waits; the
+  `no_std` crate is written so it drops in without a rewrite.
+- **Hash function** — `keccak256` on chain (cheap, the EVM's native), `blake2s`
+  in magma (device-preferred). The plan pins **keccak256** for the EVM side and
+  leaves the device's hash as an `Env` extern (the Lean model abstracts it, like
+  magma's ADR-1), so the proof does not depend on the choice.
+- **Random-oracle assumption** — the hash is assumed collision-resistant; the
+  plan states it (magma ADR-1 precedent) and does not attempt to prove it.

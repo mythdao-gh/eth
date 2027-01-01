@@ -37,6 +37,9 @@ repo tracks only the shared plan, docs, and cross-repo scripts.
   delegation plan, with [implementation notes](./docs/wallet-delegation/IMPLEMENTATION.md).
 - **[PLAN-wrapper-swaps.md](./PLAN-wrapper-swaps.md)** — wrapper-aware swaps: swap
   the inner token, not the wrapper (unwrap → swap → wrap, any venue, nested).
+- **[PLAN-clear-signing.md](./PLAN-clear-signing.md)** — clear signing: nested
+  preimages, a descriptive DSL asserted by hash, ERC-7730/EIP-712 compatibility,
+  Rust/Solidity interpreters with Lean proofs, floret/pico-evm/in-page UIs.
 
 ## Dependency model
 
