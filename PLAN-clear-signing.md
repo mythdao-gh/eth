@@ -53,11 +53,15 @@ small interpreter implemented in Solidity (for the on-chain assertion), in Rust
 
 ## 1. Requirements
 
-- **R-1 — nested preimage encoding.** A preimage is a **tree** with two node
-  shapes: a *raw bytes* node (initial byte `0x00`, a length, then the bytes) and
-  a *hash-of-parts* node (any other initial byte, a length, then that many
-  nested nodes concatenated). Decoding yields the tree, not a flat blob; hashing
-  a node is defined so the digest the chain asserts is a function of the tree.
+- **R-1 — nested preimage encoding (with hash references).** A preimage is a
+  **tree** with three node shapes: a *raw bytes* node (initial byte `0x00`, a
+  length, then the bytes), a *hash-of-parts* node (any other initial byte, a
+  length, then that many nested nodes concatenated), and a *hash reference*
+  (`0xFF` then a 32-byte hash whose preimage is supplied as a side preimage set).
+  Decoding yields the tree, not a flat blob; hashing a node is defined so the
+  digest the chain asserts is a function of the tree. **A path can descend
+  through a hash reference** — the interpreter dereferences (verify the looked-up
+  preimage hashes to the reference) and continues parsing.
 - **R-2 — a DSL that says what it means.** A DSL (a small typed term language)
   describes the meaning of a preimage's nodes in display terms (labels, units,
   intents, interpolations, checks). **The enforcing contract asserts the hash of
@@ -80,7 +84,8 @@ small interpreter implemented in Solidity (for the on-chain assertion), in Rust
   (the `magma2` pattern: DSL → generated opcode table + `step`, hand-written
   machine model, conformance traces replayed in Lean) — and proofs of the
   properties the signer relies on (decoder totality/termination, render soundness,
-  no-hash-confusion, preimage-tree injectivity).
+  no-hash-confusion, preimage-tree injectivity, hash-reference dereference
+  soundness, nesting soundness).
 - **R-5 — integration.** UIs (floret wallet host, pico-evm when free, in-page
   frontends on the websites contract pages) and contracts (a helper library used
   in every contract here: assert the DSL hash + expose the preimage/DSL pair).
@@ -96,20 +101,27 @@ A preimage is a byte string decoded into a **tree**:
 ```text
 node :=
   0x00 ‖ len ‖ bytes          -- raw bytes (len = uvarint / u64 LE? see §2.2)
-  b    ‖ len ‖ node_1 … node_n -- b != 0x00: hash-of-parts; len = n (segment count)
+  0xFF ‖ H32                  -- hash reference: an opaque hash, its preimage is NOT here
+  b    ‖ len ‖ node_1 … node_n -- b != 0x00, b != 0xFF: hash-of-parts; len = n (segment count)
 ```
 
 - **First byte `0x00`** ⇒ raw bytes: the following length is the byte count and
   the payload follows verbatim. This is the leaf.
+- **First byte `0xFF`** ⇒ a **hash reference**: a 32-byte hash whose preimage is
+  supplied elsewhere (a preimage *set* / side table, see §2.4). Its hash **is**
+  the value (`hash(hashRef(h)) = h`) — so a payload can commit to a huge or
+  recursive structure without inlining it, and a path can descend through the
+  reference once the preimage is available.
 - **Any other first byte `b`** ⇒ a composite: `b` is the *domain tag* (so
   different kinds of composites can never collide), the length is the **number
   of nested segments**, and the segments are concatenated in order. Each segment
-  is itself a node (leaf or composite), so nesting is arbitrary.
+  is itself a node (leaf, hash reference, or composite), so nesting is arbitrary.
 - The tag byte is kept in the hash: a leaf and a composite of the same bytes
   hash differently, and two composites with different tags hash differently.
 
 ```text
 hash(leaf(0x00, bytes))        = H(0x00 ‖ len ‖ bytes)
+hash(hashRef(h))               = h
 hash(composite(tag=b, parts))  = H(b ‖ len ‖ hash(parts[0]) ‖ … ‖ hash(parts[n-1]))
 ```
 
@@ -141,6 +153,29 @@ canonical hash form pins one width so no two encodings hash the same tree.
 - The DSL (§3) addresses nodes by **path** (like ERC-7730's `#.a.b.[0]`), which
   is exactly a walk down the composite's segments.
 
+### 2.4 Hash references: paths dereference a hash and continue
+
+A hash reference (`0xFF ‖ H`) lets a preimage commit to a structure without
+inlining it. The interpreter is given a **preimage set** alongside the root
+preimage (a map `H → node`), and **a path that descends into a hash reference
+dereferences and continues**: `#.a.b` where `a` is a hash reference looks up
+`preimages[hash(a)]`, parses `b` inside that subtree, and so on, to any depth.
+
+- **Dereferencing is verified, not trusted.** The looked-up preimage must hash
+  to the referenced `H` (`hash(preimages[H]) == H`) or it is a refusal
+  (`BadPreimage(H)`), never a render. A preimage set is just a cache; the hash
+  is the authority.
+- **A missing preimage is a refusal** (`MissingPreimage(H)`) — the device shows
+  the digest and says the preimage was not provided; it never guesses or
+  fabricates a label. The signer can supply the preimage out-of-band (a
+  QR/dedicated fetch) and re-run.
+- **Cycles are refused.** A hash reference to a preimage already on the current
+  dereference stack is `HashCycle(H)` (the same rule as the wrapper walk in
+  `eth/swap`); a repeated non-cyclic reference is fine.
+- A **signed payload can therefore commit to a large structure** (a `Step[]`
+  route, a flow, a nested struct) by hashing its root and carrying only the
+  small outer tree; the display walks into whichever subtree the signer needs.
+
 ---
 
 ## 3. The DSL: what the preimage means (R-2)
@@ -149,7 +184,8 @@ canonical hash form pins one width so no two encodings hash the same tree.
 
 A small typed term language with one job: **describe how to display the nodes of
 a preimage**. It is not a general programming language and cannot compute hashes
-or call contracts.
+or call contracts — it can only **reference** hashes (dereference a verified
+preimage, §2.4) and **embed** other descriptors (§3.4).
 
 ```text
 descriptor :=
@@ -165,8 +201,9 @@ format :=
 
 field :=
   { path: path                    -- #.to, #.args.[0], @.value, $.meta.const
-  , type: typeRef                 -- primitive | token | address | enum | list | struct
+  , type: typeRef                 -- primitive | token | address | enum | list | struct | descriptor
   , params: { … }                 -- type-specific (ticker, decimals, tokenPath, enum map…)
+  , descriptor: nested?           -- when type == descriptor, see §3.4 (nesting)
   , visible: always | optional | hidden }
 
 path := root segment*
@@ -196,9 +233,38 @@ uniformly. Two things this buys:
 
 `typeRef` is a **closed** set (R-4 keeps it small so Solidity can interpret the
 same tree): `uint`, `int`, `address`, `bool`, `bytes`, `string`, `token` (with
-`decimals`/`ticker`), `date`, `enum`, `amount`, `struct`, `list`. That is a
-subset of ERC-7730's formatter list (§4 compiles the rest into leaves or
-rejects).
+`decimals`/`ticker`), `date`, `enum`, `amount`, `struct`, `list`, `descriptor`
+(the nested form, §3.4). That is a subset of ERC-7730's formatter list (§4
+compiles the rest into leaves or rejects).
+
+### 3.4 Nesting: embedding another contract's DSL, even dynamically
+
+A `descriptor`-typed field **embeds another DSL** into an entry. Three forms:
+
+1. **Inline** `nested: descriptor`: a full nested `descriptor` value inside the
+   field, interpreted against the node's subtree (or the dereferenced preimage
+   when the node is a hash reference) — the root descriptor composes its cell's
+   display.
+2. **By contract** `nested: descriptorOf(scope)` where `scope` is an address or
+   a **path** resolving to one (the same scope rule as §3.2): the nested
+   descriptor is that contract's pinned `descriptorHash()` — verified
+   `H(nested) == descriptorHash()`, never trusted by who sent it.
+3. **Dynamic via data** `nested: descriptorOf(#.target)` or
+   `nested: descriptorByHash(#.descriptorHash)`: the **data names** which
+   descriptor applies. `descriptorOf(path)` reads the contract `path` resolves
+   to and uses its pinned `descriptorHash()`; `descriptorByHash(path)` reads the
+   32-byte hash at `path` and requires the interpreter to have the descriptor
+   whose `H(dsl)` equals it (from the same preimage-set discipline as §2.4 — a
+   missing one is `MissingDescriptor(hash)`, not a guess).
+
+In all three forms the nested interpretation is the **same interpreter
+recursively**: a nested descriptor is checked by its own hash (`descriptorOf`
+point) and its own predicates, and its fields are drawn from the nested node —
+which is how a route step, a flow call, or a contract's calldata embedded in a
+larger signed payload gets its own clear display instead of an opaque blob. A
+nesting cycle is refused (`DescriptorCycle(scope)`), matching §2.4's hash-cycle
+rule. The depth is bounded only by gas (the same "no cap" choice as §2.4) and
+by the caller-supplied descriptor availability.
 
 ### 3.2 Semantic checks the DSL may state (the "meaning" part)
 
@@ -344,7 +410,7 @@ source of truth — the `magma2` pattern:
 | artifact | role |
 | --- | --- |
 | `spec/dsl.md` + `spec/ir.md` | the normative grammar and the IR opcode table |
-| `rust/` (a `no_std` crate, `#![no_std]` so pico-evm can link it) | the device interpreter: decode preimage, verify digest, walk the DSL, render a display tree |
+| `rust/` (a `no_std` crate, `#![no_std]` so pico-evm can link it) | the device interpreter: decode preimage, verify digest, walk the DSL (hash-reference dereference, slices, nested descriptors), render a display tree |
 | `solidity/` (`PreimageLib.sol`, `DslHash.sol`) | the on-chain side: encode/decode the tree, hash a node, assert a DSL hash — the **helper library used in every contract** |
 | `lean/` (`DslSpec/`, `DslProofs/`) | the Lean 4 model: machine model hand-written, opcode table + `step` **generated** from the IR, `run` fuel-bounded, conformance traces replayed (`lake exe dsldsl-check traces`) |
 
@@ -352,7 +418,10 @@ The Lean model reuses the `magma2` shape exactly (`MagmaSpec/Machine.lean`
 hand-written, `Step.lean` generated, `MagmaProofs/Basic.lean` proved invariants,
 `traces/` from the Rust evaluator with the oracle table replayed in Lean). The
 `Env` externs abstract the hash (to be modelled as a random oracle in later
-proof work, exactly as magma's ADR-1 says).
+proof work, exactly as magma's ADR-1 says) and the **preimage store** (the
+hash-reference dereference lookup, plus the descriptor fetch for nesting): the
+model takes both as oracle-like externs so the proofs do not depend on how the
+bytes are stored, only that a dereferenced preimage is verified by its hash.
 
 ### 5.2 What is proved (Lean), and in what order
 
@@ -361,7 +430,16 @@ proof work, exactly as magma's ADR-1 says).
    error; no unbounded recursion (fuel/structural recursion on remaining input).
 2. **Hash injectivity shape / no confusion** — leaf and composite hashes cannot
    collide *structurally* (different tags), and the tree hash is a function only
-   of the canonical form (length width pinned).
+   of the canonical form (length width pinned). A hash reference's hash is the
+   referenced value itself (no leaf/composite confusion, since `0xFF` never
+   collides with `0x00` or another tag).
+2b. **Dereference soundness** — every hash-reference lookup returns a preimage
+   whose hash equals the referenced `H` (the `BadPreimage` refusal is the
+   inverse), a missing one refuses, and a cycle is refused rather than looping
+   (dereference is a structural recursion on a decreasing set / stack).
+2c. **Nesting soundness** — a nested descriptor is verified by its own hash
+   (`descriptorOf`/`descriptorByHash`) and its fields are drawn from the nested
+   node; a nesting cycle refuses (`DescriptorCycle`).
 3. **Render soundness** — every field the interpreter draws comes from a path
    that exists in the preimage (no invention), and a `visible: always` field is
    never dropped; a failed predicate refuses rather than renders.
@@ -404,6 +482,8 @@ library PreimageLib {
     function requireContractDigest(bytes calldata preimage, bytes calldata path, uint8 what, address target) internal view;
     /// Read a slice `[start:end]` of a node (accurate byte positions/lengths).
     function slice(bytes calldata preimage, bytes calldata path, uint32 start, uint32 end) internal pure returns (bytes memory);
+    /// Dereference a hash reference node against a supplied preimage (verifying hash(preimage) == H).
+    function dereference(bytes32 h, bytes calldata preimage) internal pure returns (bytes memory);
     /// The digest a signer signs: binds the preimage AND the descriptor hash.
     function signedDigest(bytes calldata preimage, bytes calldata dsl) internal pure returns (bytes32);
 }
@@ -444,10 +524,10 @@ a one-line assert plus the pinned hash.
 
 | id | milestone | done when |
 | --- | --- | --- |
-| C-0 | **the encoding** — `spec/preimage.md` (node shape, length encoding, tag bytes, canonical hash), `rust/preimage` (`no_std`) decode/encode/hash, `solidity/PreimageLib.sol` | forge + rust tests: round-trip every shape; leaf/composite tag separation; deep nesting; malformed (over-long len, truncated, zero parts) rejected; pinned cross-language vectors |
-| C-1 | **the DSL + IR** — `spec/dsl.md`, `spec/ir.md`, the compiler (`erc7730-to-dsl`) | ERC-7730 v2 corpus compiles (or fails with a typed error); path/slice/`@`-root coverage (slices are path grammar); `interpolatedIntent`; the `descriptorOf(scope)` predicate emitted for every compiled descriptor, `scope` accepting `this`/literal/path; `digestOf(path, what, target)`; a golden-descriptor suite |
-| C-2 | **the Rust interpreter** — decode → verify digest → walk DSL → display tree | a golden display for every descriptor shape; a wrong preimage refused; predicates refuse not render; `no_std` build green |
-| C-3 | **the Solidity helper** — `PreimageLib` + `requireDescriptor` / `requireDescriptorFor` / `requireDescriptorForPath` / `requireContractDigest` / `slice` / `signedDigest`, pinned vectors, differential fuzz vs Rust | `digest`/`hashNode` byte-identical to Rust; gas bounded; a contract asserting a DSL hash refuses a swapped DSL; a validly signed call with a different (friendlier) descriptor reverts `DescriptorMismatch`; `descriptorOf(other)` accepts a shared descriptor and rejects a mismatched one; `descriptorOf(path)` resolves a contract from the data, rejects a non-address; `digestOf` checks a digest against the target's codeHash/descriptorHash; a slice of a leaf returns the exact byte range; `signedDigest` binds the descriptor hash |
+| C-0 | **the encoding** — `spec/preimage.md` (node shape, length encoding, tag bytes, canonical hash, the `0xFF` hash reference), `rust/preimage` (`no_std`) decode/encode/hash/dereference, `solidity/PreimageLib.sol` | forge + rust tests: round-trip every shape; leaf/composite/hash-reference tag separation; deep nesting; malformed (over-long len, truncated, zero parts) rejected; a hash reference dereferences to its preimage, rejects a bad preimage and a cycle; pinned cross-language vectors |
+| C-1 | **the DSL + IR** — `spec/dsl.md`, `spec/ir.md`, the compiler (`erc7730-to-dsl`) | ERC-7730 v2 corpus compiles (or fails with a typed error); path/slice/`@`-root coverage (slices are path grammar); `interpolatedIntent`; the `descriptorOf(scope)` predicate emitted for every compiled descriptor, `scope` accepting `this`/literal/path; `digestOf(path, what, target)`; a `descriptor`-typed field embeds a nested DSL (inline, by contract, or dynamically via a data path); a golden-descriptor suite |
+| C-2 | **the Rust interpreter** — decode → verify digest → walk DSL (hash-reference dereference, slices, nested descriptors) → display tree | a golden display for every descriptor shape; a wrong preimage refused; predicates refuse not render; a path through a hash reference dereferences and continues; a missing preimage/descriptor refuses; a nest-to-a-contract descriptor verifies its hash; `no_std` build green |
+| C-3 | **the Solidity helper** — `PreimageLib` + `requireDescriptor` / `requireDescriptorFor` / `requireDescriptorForPath` / `requireContractDigest` / `slice` / `dereference` / `signedDigest`, pinned vectors, differential fuzz vs Rust | `digest`/`hashNode` byte-identical to Rust; gas bounded; a contract asserting a DSL hash refuses a swapped DSL; a validly signed call with a different (friendlier) descriptor reverts `DescriptorMismatch`; `descriptorOf(other)` accepts a shared descriptor and rejects a mismatched one; `descriptorOf(path)` resolves a contract from the data, rejects a non-address; `digestOf` checks a digest against the target's codeHash/descriptorHash; a slice of a leaf returns the exact byte range; a hash reference dereferences only to its preimage; `signedDigest` binds the descriptor hash |
 | C-4 | **the Lean model + proofs** — `DslSpec` (machine, generated `Step`) + `DslProofs`; conformance traces | decoder totality/termination, hash-confusion, render soundness proved (no `sorry`); trace replay 100% |
 | C-5 | **EIP-712** — typed data → preimage tree + domain `@`-root; `signTypedData` clear-sign path | a 712 struct renders the same as its calldata twin; the domain fields show; a tampered message digest refused |
 | C-6 | **integration** — floret wallet-host render; the websites clear-sign panel; `contract-api`/`flow` attach; every contract's entry points call `PreimageLib`; pico-evm when free | floret signs a contract call after showing the field list; the panel renders the same display for the same input; pico-evm links the `no_std` crate (deferred until it is free) |
@@ -460,10 +540,24 @@ Order: C-0 → C-1 → C-2 → C-3 → C-4 → C-5 → C-6 (C-2/C-3 can overlap 
 
 - **Length encoding** (§2.2): fixed `u64` (recommended) vs varint; the wire form
   may allow varint, the canonical hash form pins one.
-- **Tag byte space**: `0x00` = raw bytes; `0x01` = calldata; `0x02` = EIP-712
-  struct; `0x03` = flow; `0x04` = swap route; the rest reserved. A table in the
-  spec, extended only by a versioned doc; an unknown tag is a decode error (never
-  a guess).
+- **Tag byte space**: `0x00` = raw bytes; `0xFF` = hash reference (§2.4); `0x01` =
+  calldata; `0x02` = EIP-712 struct; `0x03` = flow; `0x04` = swap route; the rest
+  reserved. A table in the spec, extended only by a versioned doc; an unknown
+  tag is a decode error (never a guess). `0xFF` is reserved for `hashRef` so a
+  composite tag can never be confused with it.
+- **Hash references** — a `0xFF ‖ H` node commits to a structure not inlined in
+  the preimage; the preimage set is a cache, the hash is the authority (a
+  looked-up preimage must hash to `H`, else `BadPreimage`). A missing preimage
+  or descriptor refuses rather than guessing; a reference cycle refuses
+  (`HashCycle`/`DescriptorCycle`). The interpreter's preimage-set lookup and
+  descriptor fetch are `Env` externs in the Lean model so the proofs hold for
+  any storage.
+- **Nesting** — a `descriptor`-typed field embeds another DSL inline, by
+  contract (`descriptorOf(scope)`), or dynamically via a data path
+  (`descriptorOf(#.target)` / `descriptorByHash(#.descriptorHash)`). In every
+  form the nested descriptor is verified by its own hash before it renders; the
+  interpreter is the same one recursively; nesting depth is uncapped (gas is the
+  bound, as with hash references) and a cycle refuses.
 - **ERC-7730 `visible: hidden`** — a descriptor may hide a field. The device
   must still enforce R-2's "no invention": a hidden field is *omitted* only if
   the descriptor is the one the contract pinned (hash) — otherwise hidden fields
