@@ -1,6 +1,6 @@
 # PLAN: clear signing — nested preimages, descriptive DSL, on-device interpretation
 
-Status: **DRAFT v2 — for review** · 2026-12-30 · scope: new package `eth/preimage`
+Status: **IMPLEMENTED — C-0..C-6 landed (eth/preimage 4cacc26, eth/clearsign 4654529, websites c79e95f); 8 rust + 10 forge preimage tests, 11 rust DSL tests, 3 compiler tests, Lean proofs build; the websites clear-sign panel works in a browser. Follow-ups: floret / pico-evm / contract-api / flow surface wiring.** · 2026-12-30 · scope: new package `eth/preimage`
 (`mythdao-gh/preimage`) + `eth/clearsign` (`mythdao-gh/clearsign`) + interpreters in
 Rust/Solidity/Lean + UI integration (floret, pico-evm, the websites' contract pages)
 
@@ -633,3 +633,48 @@ Order: C-0 → C-1 → C-2 → C-3 → C-4 → C-5 → C-6 (C-2/C-3 can overlap 
   magma's ADR-1), so the proof does not depend on the choice.
 - **Random-oracle assumption** — the hash is assumed collision-resistant; the
   plan states it (magma ADR-1 precedent) and does not attempt to prove it.
+
+
+---
+
+## 9. Implementation log
+
+- **C-0 (the encoding) ✅** — `mythdao-gh/preimage` @ `4cacc26`: `spec/preimage.md`, the
+  `no_std` Rust crate (`preimage`): leaf/composite encode/decode/hash, hash-keyed
+  `Store` (resolve → `NeedPreimage` / `BadPreimage`), slices; the Solidity
+  `PreimageLib` (`hashNode`, `digest`, `requirePreimage`, `requireDescriptor`,
+  `requireDescriptorFor`, `requireDescriptorForPath`, `requireContractDigest`,
+  `slice`, `leafAtPath`, `nodeAtPath`, `addressAtPath`, `signedDigest`).
+  Pinned cross-language vectors: `leaf("hello")` = `0x33481df7…d40`,
+  calldata vector `0x78d2d754…f7b`. Tests: 8 rust + 10 forge.
+- **C-1 (DSL + IR) ✅** — `mythdao-gh/clearsign` @ `afeed51`: `spec/dsl.md`,
+  `spec/ir.md`; the compiler `compiler/erc7730-to-dsl.mjs` (ERC-7730 v2 →
+  IR: paths/slices, formatters → the closed type set, `descriptorOf(this)`
+  emitted for every compiled descriptor, `interpolatedIntent`; unsupported
+  formatters are a compile error); 3 node tests.
+- **C-2 (Rust interpreter) ✅** — `rust/dsl` (`clearsign-dsl`, `no_std`): decode
+  descriptor → verify digest → walk the preimage sequence (slices, hash-keyed
+  preimage resolution, nested descriptors inline/contract/byHash, predicates
+  refuse not render). 11 rust tests incl. a JS-compiled golden descriptor.
+- **C-3 (Solidity helper) ✅** — in `eth/preimage/solidity/PreimageLib.sol`;
+  forge tests: descriptor, descriptor-for, descriptor-for-path, contract-digest
+  (codeHash), slice, preimage check, signedDigest binding, pinned vectors.
+- **C-4 (Lean model + proofs) ✅** — `clearsign/lean`: `DslSpec` (Node, encode,
+  decode, hash-keyed store), `DslProofs` (tag separation leaf/composite and
+  composite/composite, leaf injectivity, composite-length, hash-keyed resolution
+  soundness); `lake build` OK, no `sorry`.
+- **C-5 (EIP-712) ✅** — `compiler/eip712-to-preimage.mjs`: a struct is a
+  composite (0x02), the domain a container composite (0x05); arrays/structs nest.
+  Golden fixtures (`eip712_root.seq`, `eip712_domain.seq`, `eip712.dsl`) render
+  in the Rust interpreter: struct fields + domain fields show; a tampered message
+  digest is refused.
+- **C-6 (integration, in-page) ✅** — `rust/dsl-wasm` (wasm-bindgen) → the
+  websites `contracts` project: `clearsign.html` + `src/clearsign.js` — preimage +
+  descriptor → the display field list via the WASM interpreter; sample buttons.
+  Verified in a browser: intent "Send — Send {value} to {to}", Amount
+  `0.000000000000012345 TKN`, To `0x…44`.
+- **Follow-ups (not blockers):** floret wallet-host render before
+  `signTransaction`/`signTypedData`; pico-evm links the `no_std` crate when free;
+  `contract-api`/`flow` attach `(preimage, dsl)` to a flow's `sign712` step;
+  every contract's entry points call `PreimageLib` (`descriptorHash()` +
+  `requireDescriptorFor(dsl, address(this))`).
